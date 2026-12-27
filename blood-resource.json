@@ -1,27 +1,62 @@
 {
+  "$schema": "https://raw.githubusercontent.com/hashgraph-online/awesome-blood/main/schema/blood-resource-v1.1.0.schema.json",
+  "specVersion": "1.1.0",
   "name": "boapi",
   "version": "0.1.0",
-  "description": "Spec-first OpenAPI 3.0 & 3.1 to Blood code generator coupling models, @derive(http.Api) server contracts, and ergonomic typed SDK clients.",
-  "repository": "https://github.com/immannino/boapi",
+  "kind": "cli-tool",
+  "summary": "Spec-first OpenAPI 3.0 and 3.1 to Blood generator producing JSON models, @derive(http.Api) servers, typed SDK clients, and breaking-change diffs.",
+  "url": "https://github.com/immannino/boapi",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/immannino/boapi.git"
+  },
   "license": "MIT",
-  "toolchain": "0.0.25",
-  "kind": "tool",
-  "namespace": "boapi",
-  "entry": "boapi.main",
-  "keywords": [
+  "blood": {
+    "testedVersions": [
+      "0.0.25"
+    ],
+    "notes": "Tested on Blood 0.0.25 (macOS arm64, Linux x86_64, Linux arm64). Generated servers target Blood 0.0.25 @derive(http.Api)."
+  },
+  "platforms": [
+    "linux",
+    "macos"
+  ],
+  "maturity": "experimental",
+  "topics": [
     "openapi",
     "codegen",
     "http",
     "sdk",
     "server",
-    "models",
-    "swagger",
-    "api"
+    "api",
+    "cli"
   ],
-  "capabilities": [
-    "Env",
-    "Fs",
-    "Stdio"
+  "maintainers": [
+    {
+      "github": "immannino"
+    }
   ],
-  "ffi": false
+  "usage": {
+    "summary": "Build the boapi CLI with Blood, point boapi.toml at an OpenAPI 3.0 or 3.1 YAML or JSON spec, and run generate, check, lint, or diff.",
+    "commands": [
+      {
+        "label": "Build CLI",
+        "command": "blood build boapi.main -o target/boapi"
+      },
+      {
+        "label": "Generate models, server, and SDK",
+        "command": "boapi generate --config boapi.toml"
+      },
+      {
+        "label": "Check for breaking spec changes",
+        "command": "boapi diff old.yaml new.yaml"
+      }
+    ]
+  },
+  "safety": {
+    "notes": [
+      "Pure Blood with zero FFI and minimal capabilities (Env, Fs, Stdio); targets pre-alpha Blood 0.0.25.",
+      "Generated HTTP servers and SDK clients run on Blood's pkg/http and unaudited pre-alpha TLS/crypto; review upstream safety caveats before production use."
+    ]
+  }
 }

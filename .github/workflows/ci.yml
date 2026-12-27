@@ -32,6 +32,7 @@ jobs:
         run: |
           export PATH="$HOME/.blood/bin:$PATH"
           blood --version
+          blood pkg fetch
           blood check
           blood lint
           blood test
@@ -40,4 +41,4 @@ jobs:
           ./target/boapi version
           ./target/boapi check --config examples/petstore/boapi.toml
           ./target/boapi lint --config examples/petstore/boapi.toml --strict
-          (cd examples/petstore && blood check && blood lint && blood test)
+          (cd examples/petstore && blood pkg fetch && blood check && blood lint && blood test)
