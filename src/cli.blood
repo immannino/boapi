@@ -2,7 +2,7 @@
 namespace boapi;
 
 priv const HELP_TEXT: str = """
-boapi 0.1.0 — Spec-first OpenAPI 3.0 & 3.1 to Blood code generator
+boapi 0.1.1 — Spec-first OpenAPI 3.0 & 3.1 to Blood code generator
 
 Usage:
   boapi init [--dir DIR] [--force]
@@ -24,7 +24,7 @@ priv const SAMPLE_OPENAPI_YAML: str = """
 openapi: 3.1.0
 info:
   title: Sample API
-  version: 0.1.0
+  version: 0.1.1
   description: Starter OpenAPI 3.1 specification scaffolded by boapi.
 servers:
   - url: http://localhost:8080

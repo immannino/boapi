@@ -298,3 +298,11 @@ test "CLI init, generate, check, drift detection, prune, lint, diff, and inspect
         assert diff_parsed.breaking_count == 0u64
     }
 }
+
+test "boapi exec programmatic helper returns exit codes cleanly" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        assert exec(["version"]) == 0u8
+        assert exec(["--help"]) == 0u8
+        assert exec(["unknown-cmd"]) == 2u8
+    }
+}

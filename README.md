@@ -16,6 +16,35 @@ Spec-first **OpenAPI 3.0 & 3.1 → Blood** code generator coupling **models + `@
 
 ## Quickstart
 
+### Zero-Install `blood run` (`go tool` / `go generate` Style)
+
+Pin `boapi` in a `tools/` workspace member and run it via `blood run` with zero global installation:
+
+```blood
+// tools/package.blood (workspace member)
+Package {
+    name: "tools"
+    src: "."
+    deps: [
+        Dep { name: "boapi", source: .Git { url: "https://github.com/immannino/boapi.git", tag: "v0.1.1" }, caps: [.Env, .Fs, .Stdio] }
+    ]
+}
+
+// tools/boapi.blood — 1-line CLI shim
+namespace tools.boapi
+pub fn main() -> u8 { provide { std.sys.Host } { boapi.cli_main() } }
+```
+
+```sh
+blood run tools.boapi -- generate
+blood run tools.boapi -- check
+blood run tools.boapi -- diff old.yaml openapi.yaml
+```
+
+For multi-tool `go generate ./...` scripts, call `boapi.exec(["generate", "--config", "boapi.toml"])` (returns `u8` exit status) or `boapi.run_cli(args)` (returns `Outcome { code, stdout, stderr }` in-process).
+
+### Or Build the Standalone CLI Binary
+
 Build the CLI with Blood `0.0.25`:
 
 ```sh
