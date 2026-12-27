@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Blood 0.0.25
+        run: |
+          BLOOD_VERSION=$(sed -n 's/^ *toolchain: "\(.*\)"$/\1/p' workspace.blood)
+          [ -n "$BLOOD_VERSION" ] || { echo "no toolchain pin in workspace.blood" >&2; exit 1; }
+          work=$(mktemp -d)
+          cd "$work"
+          curl -fsSL --retry 5 --retry-all-errors -o install.sh "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh install.sh --version "$BLOOD_VERSION"
+
+      - name: Check, lint, test, and build
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood --version
+          blood check
+          blood lint
+          blood test
+          mkdir -p target
+          blood build boapi.main -o target/boapi
+          ./target/boapi version
+          ./target/boapi check --config examples/petstore/boapi.toml
+          ./target/boapi lint --config examples/petstore/boapi.toml --strict
+          (cd examples/petstore && blood check && blood lint && blood test)

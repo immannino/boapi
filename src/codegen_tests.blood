@@ -1,0 +1,145 @@
+/// Tests for `boapi.toml` config parsing, `[[type_overrides]]`, and coupled code generation
+/// (`models.gen.blood`, `server.gen.blood`, `sdk.gen.blood`).
+namespace boapi;
+
+test "parses full boapi.toml including type_overrides and mode options" {
+    let raw: str = """
+    spec = "api/openapi.yaml"
+    out = "src/gen"
+    namespace = "petstore.api"
+    mode = "all"
+    service_name = "Petstore"
+    group_by_tag = true
+    emit_validation = true
+    emit_problem_details = true
+    emit_loopback_helpers = true
+    sdk_retry_defaults = false
+    sdk_default_timeout_ms = 15000
+
+    [[type_overrides]]
+    format = "uuid"
+    blood_type = "str"
+
+    [[type_overrides]]
+    schema = "CustomId"
+    blood_type = "u64"
+    """
+    let cfg: BoapiConfig = parse_config(raw)?
+    assert cfg.spec == "api/openapi.yaml"
+    assert cfg.out == "src/gen"
+    assert cfg.namespace_name == "petstore.api"
+    assert cfg.mode == .All
+    assert cfg.service_name == "Petstore"
+    assert cfg.group_by_tag
+    assert cfg.emit_validation
+    assert cfg.emit_problem_details
+    assert cfg.emit_loopback_helpers
+    assert !cfg.sdk_retry_defaults
+    assert cfg.sdk_default_timeout_ms == 15000u64
+    assert cfg.type_overrides.len() == 2u64
+    assert cfg.find_override("CustomId", "") == .Some("u64")
+    assert cfg.find_override("", "uuid") == .Some("str")
+}
+
+test "rejects invalid mode and negative timeout in boapi.toml" {
+    let bad_mode = try parse_config("mode = 'bogus'\n")
+    assert bad_mode is .Err(ConfigError.Invalid { .. })
+    let bad_timeout = try parse_config("sdk_default_timeout_ms = -5\n")
+    assert bad_timeout is .Err(ConfigError.Invalid { .. })
+}
+
+test "generates coupled models, server, and sdk from OpenAPI 3.1 spec" {
+    let cfg: BoapiConfig = BoapiConfig {
+        spec: "petstore.yaml",
+        out: "src/api",
+        namespace_name: "petstore",
+        service_name: "Petstore",
+        group_by_tag: true,
+        emit_validation: true,
+        emit_problem_details: true,
+        emit_loopback_helpers: true,
+        sdk_retry_defaults: true,
+        sdk_default_timeout_ms: 12000u64,
+    }
+    let spec: ApiSpec = load_spec(PETSTORE_31_YAML, "petstore.yaml", cfg)?
+
+    let models: str = generate_models(spec, cfg)
+    assert models.contains("namespace petstore")
+    assert models.contains("pub struct ValidationIssue")
+    assert models.contains("pub enum PetStatus")
+    assert models.contains("@std.Json(rename: \"available\") Available")
+    assert models.contains("pub fn PetStatus.as_str")
+    assert models.contains("pub fn PetStatus.from_str")
+    assert models.contains("@std.Json(rename: \"type\", omit_empty: true) pub type_: Option<str> = .None")
+    assert models.contains("@std.Json(rename: \"match\", omit_empty: true) pub match_: Option<str> = .None")
+    assert models.contains("pub fn Pet.validate")
+    assert models.contains("rule: \"minLength\"")
+    assert models.contains("rule: \"maxItems\"")
+    assert models.contains("pub enum PaymentMethod")
+
+    let server: str = generate_server(spec, cfg)
+    assert server.contains("impl http.ParamValue for PetStatus")
+    assert server.contains("pub enum PetstoreError")
+    assert server.contains("impl http.Status for PetstoreError")
+    assert server.contains("impl http.Problem for PetstoreError")
+    assert server.contains("@derive(http.Api)")
+    assert server.contains("pub service Petstore")
+    assert server.contains("@http.get(path: \"/pets/{pet_id}\"")
+    assert server.contains("@http.query_params(limit: \"limit\", status: \"status\", tag: \"tag\")")
+    assert server.contains("@http.headers(x_request_id: \"X-Request-Id\")")
+    assert server.contains("@http.post(path: \"/pets\", status: 201")
+    assert server.contains("@http.body(body)")
+    assert server.contains("@http.Api(description: \"Petstore Pro\")")
+    assert server.contains("pub fn loopback_client() -> Petstore.Http.Client")
+
+    let sdk: str = generate_sdk(spec, cfg)
+    assert sdk.contains("pub enum Auth")
+    assert sdk.contains("pub fn Auth.bearer_auth")
+    assert sdk.contains("pub fn Auth.api_key_auth")
+    assert sdk.contains("pub fn Auth.query_key")
+    assert sdk.contains("pub fn Auth.basic_auth")
+    assert sdk.contains("pub struct ClientConfig")
+    assert sdk.contains("pub timeout_ms: u64 = 12000u64")
+    assert sdk.contains("pub enum SdkError")
+    assert sdk.contains("problem: Option<http.ProblemDetails>")
+    assert sdk.contains("pub struct PetstoreClient")
+    assert sdk.contains("pub struct PetsApi")
+    assert sdk.contains("pub struct StoreApi")
+    assert sdk.contains("pub fn PetstoreClient.pets")
+    assert sdk.contains("pub fn PetsApi.list_pets")
+    assert sdk.contains("pub fn StoreApi.get_inventory")
+    assert sdk.contains("needs { http.Client } fails { SdkError }")
+}
+
+test "mode selection controls which artifacts are built deterministically" {
+    let spec: ApiSpec = load_spec(PETSTORE_31_YAML, "petstore.yaml", BoapiConfig {})?
+
+    let all_arts = build_artifacts(spec, BoapiConfig { mode: .All })
+    assert all_arts.len() == 3u64
+    assert all_arts[0u64].rel_path == "models.gen.blood"
+    assert all_arts[1u64].rel_path == "sdk.gen.blood"
+    assert all_arts[2u64].rel_path == "server.gen.blood"
+
+    // Determinism check: identical SHA-256 on repeated generation
+    let all_arts2 = build_artifacts(spec, BoapiConfig { mode: .All })
+    assert all_arts == all_arts2
+
+    let models_only = build_artifacts(spec, BoapiConfig { mode: .Models })
+    assert models_only.len() == 1u64 && models_only[0u64].rel_path == "models.gen.blood"
+
+    let sdk_only = build_artifacts(spec, BoapiConfig { mode: .Sdk })
+    assert sdk_only.len() == 2u64
+    assert sdk_only[0u64].rel_path == "models.gen.blood"
+    assert sdk_only[1u64].rel_path == "sdk.gen.blood"
+}
+
+test "type_overrides replace OpenAPI schema and format types in generated Blood" {
+    let cfg: BoapiConfig = BoapiConfig {
+        type_overrides: [
+            TypeOverride { format: "uuid", blood_type: "Uuid" },
+        ],
+    }
+    let spec: ApiSpec = load_spec(OPENAPI_30_JSON, "legacy.json", cfg)?
+    let models: str = generate_models(spec, cfg)
+    assert models.contains("pub id: Uuid,")
+}

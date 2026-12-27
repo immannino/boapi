@@ -1,0 +1,1355 @@
+/// OpenAPI 3.0 & 3.1 specification loader (YAML & JSON), JSON Pointer `$ref` resolver with
+/// cycle detection, and normalization into [[ApiSpec]].
+namespace boapi;
+
+/// Specification loading and normalization error.
+@derive(Eq, Show)
+pub enum SpecError {
+    Parse { message: str },
+    UnsupportedVersion { found: str },
+    InvalidSpec { message: str },
+}
+
+/// Formats `err` as a single human-readable diagnostic string.
+pub fn SpecError.describe(err: SpecError) -> str {
+    match err {
+        .Parse { message } => "spec parse error: ${message}",
+        .UnsupportedVersion { found } => "unsupported OpenAPI version '${found}' (expected 3.0.x or 3.1.x)",
+        .InvalidSpec { message } => "invalid OpenAPI spec: ${message}",
+    }
+}
+
+/// Parses either a JSON or YAML OpenAPI specification document into a unified `std.json.Value`.
+pub fn parse_spec_value(text: str, filename: str) -> std.json.Value fails { SpecError } {
+    let trimmed: str = text.trim()
+    let prefer_json: bool = filename.ends_with(".json")
+        || filename.ends_with(".JSON")
+        || trimmed.starts_with("{")
+    if prefer_json {
+        let json_res = try std.json.Value.parse(text)
+        match json_res {
+            .Ok(v) => return v,
+            .Err(bad) => {
+                if filename.ends_with(".json") || filename.ends_with(".JSON") {
+                    fail SpecError.Parse {
+                        message: "JSON error at byte ${bad.at}: expected ${bad.expected}",
+                    }
+                }
+            },
+        }
+    }
+    let doc: yaml.Doc = try {
+        yaml.parse(text)?
+    } catch {
+        yaml.Error { line, col, msg, .. } => fail SpecError.Parse {
+            message: "YAML error at line ${line}, col ${col}: ${msg}",
+        },
+    }
+    let .Some(root) = doc.root_id() else {
+        fail SpecError.InvalidSpec { message: "empty specification document" }
+    }
+    yaml_node_to_json(doc, root, 0u64)?
+}
+
+priv const MAX_YAML_DEPTH: u64 = 128u64
+
+priv fn yaml_node_to_json(doc: yaml.Doc, raw_id: yaml.NodeId, depth: u64) -> std.json.Value fails { SpecError } {
+    if depth > MAX_YAML_DEPTH {
+        fail SpecError.InvalidSpec { message: "YAML nesting exceeds maximum depth (${MAX_YAML_DEPTH})" }
+    }
+    let id: yaml.NodeId = match doc.kind(raw_id) {
+        .Alias => match doc.resolve(raw_id) {
+            .Some(target) => target,
+            .None => fail SpecError.InvalidSpec { message: "unresolved or cyclic YAML alias" },
+        },
+        _ => raw_id,
+    }
+    match doc.kind(id) {
+        .Doc => match doc.first_child(id) {
+            .Some(child) => yaml_node_to_json(doc, child, depth + 1u64)?,
+            .None => .Null,
+        },
+        .Map => {
+            let ob: std.json.ObjectBuilder = std.json.object()
+            let cur: Option<yaml.NodeId> = doc.first_child(id)
+            while cur is .Some(key_id) {
+                let next_val: Option<yaml.NodeId> = doc.next_child(id, key_id)
+                let .Some(val_id) = next_val else { break }
+                let resolved_key: yaml.NodeId = if doc.kind(key_id) is .Alias {
+                    doc.resolve(key_id) ?? key_id
+                } else {
+                    key_id
+                }
+                let key_str: str = doc.as_str(resolved_key) ?? ""
+                let val_json: std.json.Value = yaml_node_to_json(doc, val_id, depth + 1u64)?
+                ob.push(key_str, val_json)
+                cur = doc.next_child(id, val_id)
+            }
+            ob.finish()
+        },
+        .Seq => {
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let cur: Option<yaml.NodeId> = doc.first_child(id)
+            while cur is .Some(item_id) {
+                let elem: std.json.Value = yaml_node_to_json(doc, item_id, depth + 1u64)?
+                items.push(elem)
+                cur = doc.next_child(id, item_id)
+            }
+            std.json.Value.List { items }
+        },
+        .Scalar => {
+            if doc.is_null(id) {
+                .Null
+            } else if doc.as_bool(id) is .Some(b) {
+                .Bool { value: b }
+            } else if doc.as_i64(id) is .Some(n) {
+                std.json.Value.from_i64(n)
+            } else if doc.as_f64(id) is .Some(f) {
+                std.json.Value.from_f64(f)
+            } else {
+                .Str { value: doc.as_str(id) ?? "" }
+            }
+        },
+        .Alias => .Null,
+    }
+}
+
+// ── JSON Pointer `$ref` resolution ──────────────────────────────────────────────────────────
+
+priv fn unescape_pointer_seg(seg: str) -> str {
+    let s1: str = seg.replace("~1", "/")
+    s1.replace("~0", "~")
+}
+
+/// Resolves a local JSON Pointer reference (`#/components/schemas/Pet`) against `root`.
+pub fn resolve_json_pointer(root: std.json.Value, ref_str: str) -> Option<std.json.Value> {
+    if !ref_str.starts_with("#/") { return .None }
+    let tail: str = ref_str[2u64..ref_str.len()].clone()
+    let segs: Vec<str> = tail.split("/")
+    let cur: std.json.Value = root.clone()
+    for seg in segs {
+        let key: str = unescape_pointer_seg(seg)
+        match cur {
+            .Object { .. } => {
+                let .Some(next) = cur.get_view(key) else { return .None }
+                cur = next.to_owned()
+            },
+            .List { items } => {
+                let idx_opt: Option<u64> = try std.num.parse_u64(key)
+                let .Some(idx) = idx_opt else { return .None }
+                if idx >= items.len() { return .None }
+                cur = items.get(idx).clone()
+            },
+            _ => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+/// Extracts the component name from `#/components/<section>/<Name>`.
+pub fn ref_component_name(ref_str: str, section: str) -> Option<str> {
+    let prefix: str = "#/components/${section}/"
+    if !ref_str.starts_with(prefix) { return .None }
+    let tail: str = ref_str[prefix.len()..ref_str.len()].clone()
+    if tail.is_empty() || tail.contains("/") { return .None }
+    .Some(unescape_pointer_seg(tail))
+}
+
+// ── Normalization Context ───────────────────────────────────────────────────────────────────
+
+priv struct NormCtx {
+    priv root: std.json.Value,
+    priv cfg: BoapiConfig,
+    priv version: OpenApiVersion,
+    priv schemas: Vec<SchemaDef> = [],
+    priv schema_names: Set<str> = Set.new<str>(),
+    priv orig_to_blood: Map<str, str> = Map.new<str, str>(),
+    priv unresolved_refs: Vec<str> = [],
+    priv unresolved_set: Set<str> = Set.new<str>(),
+    priv untyped_paths: Vec<str> = [],
+}
+
+priv fn NormCtx.record_unresolved(mut ctx: NormCtx, ref_str: str) {
+    if !ctx.unresolved_set.contains(ref_str) {
+        let _ = ctx.unresolved_set.insert(ref_str.clone())
+        ctx.unresolved_refs.push(ref_str.clone())
+    }
+}
+
+priv fn NormCtx.alloc_schema_name(mut ctx: NormCtx, desired: str) -> str {
+    let base: str = sanitize_type_name(desired)
+    make_unique_ident(base, mut ctx.schema_names)
+}
+
+priv fn val_get_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(child) {
+        return child.as_str() ?? ""
+    }
+    ""
+}
+
+priv fn val_get_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    if v.get_view(key) is .Some(child) {
+        return child.as_bool() ?? fallback
+    }
+    fallback
+}
+
+priv fn val_get_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(child) {
+        return child.as_u64()
+    }
+    .None
+}
+
+priv fn val_get_f64(v: std.json.Value, key: str) -> Option<f64> {
+    if v.get_view(key) is .Some(child) {
+        return child.as_f64()
+    }
+    .None
+}
+
+/// Extracts `(primary_type, is_nullable)` handling both OpenAPI 3.0 (`type: "string", nullable: true`)
+/// and OpenAPI 3.1 (`type: ["string", "null"]`).
+priv fn extract_type_and_nullable(schema: std.json.Value) -> (str, bool) {
+    let nullable: bool = val_get_bool(schema, "nullable", false)
+    let primary: str = ""
+    if schema.get_view("type") is .Some(tval) {
+        match tval {
+            .Str { value } => {
+                if value == "null" {
+                    nullable = true
+                } else {
+                    primary = value.clone()
+                }
+            },
+            .List { items } => {
+                for i in 0..items.len() {
+                    if items.get(i).as_str() is .Some(ts) {
+                        if ts == "null" {
+                            nullable = true
+                        } else if primary.is_empty() {
+                            primary = ts
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    (primary, nullable)
+}
+
+/// Extracts normalized validation rules across OpenAPI 3.0 & 3.1 (converting 3.0 boolean
+/// `exclusiveMinimum: true` + `minimum: X` into `exclusive_minimum: .Some(X)`).
+priv fn extract_validation_rules(schema: std.json.Value) -> ValidationRules {
+    let rules: ValidationRules = ValidationRules {
+        min_length: val_get_u64(schema, "minLength"),
+        max_length: val_get_u64(schema, "maxLength"),
+        minimum: val_get_f64(schema, "minimum"),
+        maximum: val_get_f64(schema, "maximum"),
+        min_items: val_get_u64(schema, "minItems"),
+        max_items: val_get_u64(schema, "maxItems"),
+        pattern: if schema.get_view("pattern") is .Some(p) { p.as_str() } else { .None },
+    }
+    if schema.get_view("exclusiveMinimum") is .Some(em) {
+        match em {
+            .Bool { value } => {
+                if value && rules.minimum.is_some() {
+                    rules.exclusive_minimum = rules.minimum
+                    rules.minimum = .None
+                }
+            },
+            .Number { .. } => {
+                rules.exclusive_minimum = em.as_f64()
+            },
+            _ => (),
+        }
+    }
+    if schema.get_view("exclusiveMaximum") is .Some(em) {
+        match em {
+            .Bool { value } => {
+                if value && rules.maximum.is_some() {
+                    rules.exclusive_maximum = rules.maximum
+                    rules.maximum = .None
+                }
+            },
+            .Number { .. } => {
+                rules.exclusive_maximum = em.as_f64()
+            },
+            _ => (),
+        }
+    }
+    rules
+}
+
+/// Collects the set of `required` property names on `schema`.
+priv fn collect_required_set(schema: std.json.Value) -> Set<str> {
+    let req: Set<str> = Set.new<str>()
+    if schema.get_view("required") is .Some(rv) {
+        match rv {
+            .List { items } => {
+                for i in 0..items.len() {
+                    if items.get(i).as_str() is .Some(name) {
+                        let _ = req.insert(name)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    req
+}
+
+/// Resolves a `$ref` on `node` if present, with cycle detection.
+priv fn follow_ref(
+    mut ctx: NormCtx,
+    node: std.json.Value,
+    mut visited: Set<str>,
+) -> std.json.Value {
+    let cur: std.json.Value = node.clone()
+    let hops: u64 = 0u64
+    while hops < 32u64 {
+        let ref_s: str = val_get_str(cur, "$$ref")
+        if ref_s.is_empty() { return cur }
+        if visited.contains(ref_s) {
+            return cur
+        }
+        let _ = visited.insert(ref_s.clone())
+        match resolve_json_pointer(ctx.root, ref_s) {
+            .Some(target) => {
+                cur = target
+                hops += 1u64
+            },
+            .None => {
+                ctx.record_unresolved(ref_s)
+                return cur
+            },
+        }
+    }
+    cur
+}
+
+/// Collects fields from an object schema or `allOf` composition, merging fields in order.
+priv fn collect_object_fields(
+    mut ctx: NormCtx,
+    schema: std.json.Value,
+    owner_hint: str,
+    mut fields: Vec<FieldDef>,
+    mut field_index: Map<str, u64>,
+    mut used_blood: Set<str>,
+    mut visited_refs: Set<str>,
+) {
+    // Handle direct `$ref` inside `allOf`.
+    let ref_s: str = val_get_str(schema, "$$ref")
+    if !ref_s.is_empty() {
+        if visited_refs.contains(ref_s) { return }
+        let _ = visited_refs.insert(ref_s.clone())
+        match resolve_json_pointer(ctx.root, ref_s) {
+            .Some(target) => {
+                collect_object_fields(
+                    mut ctx,
+                    target,
+                    owner_hint,
+                    mut fields,
+                    mut field_index,
+                    mut used_blood,
+                    mut visited_refs,
+                )
+            },
+            .None => ctx.record_unresolved(ref_s),
+        }
+        return
+    }
+    // Handle `allOf` subschemas first.
+    if schema.get_view("allOf") is .Some(ao) {
+        match ao {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let sub: std.json.Value = items.get(i).clone()
+                    collect_object_fields(
+                        mut ctx,
+                        sub,
+                        owner_hint,
+                        mut fields,
+                        mut field_index,
+                        mut used_blood,
+                        mut visited_refs,
+                    )
+                }
+            },
+            _ => (),
+        }
+    }
+    let req_set: Set<str> = collect_required_set(schema)
+    if schema.get_view("properties") is .Some(props) {
+        match props {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let wire_name: str = keys.get(i).clone()
+                    let prop_schema: std.json.Value = values.get(i).clone()
+                    let is_req: bool = req_set.contains(wire_name)
+                    let (_, prop_nullable) = extract_type_and_nullable(prop_schema)
+                    let hint: str = "${owner_hint}${sanitize_type_name(wire_name)}"
+                    let ty: TypeRef = resolve_type_ref(mut ctx, prop_schema, hint, visited_refs)
+                    let rules: ValidationRules = extract_validation_rules(prop_schema)
+                    let desc: str = val_get_str(prop_schema, "description")
+                    let dep: bool = val_get_bool(prop_schema, "deprecated", false)
+                    if field_index.lookup(wire_name) is .Some(existing_idx) {
+                        // Later allOf clause can tighten `required` or description.
+                        let existing: FieldDef = fields[existing_idx].clone()
+                        if is_req { existing.required = true }
+                        if prop_nullable { existing.nullable = true }
+                        if !desc.is_empty() { existing.description = desc }
+                        fields[existing_idx] = existing
+                    } else {
+                        let (raw_blood, _) = sanitize_field_name(wire_name)
+                        let blood_name: str = make_unique_ident(raw_blood, mut used_blood)
+                        let needs_rename: bool = blood_name != wire_name
+                        let idx: u64 = fields.len()
+                        field_index.insert(wire_name.clone(), idx)
+                        fields.push(FieldDef {
+                            wire_name,
+                            blood_name,
+                            needs_rename,
+                            description: desc,
+                            ty,
+                            required: is_req,
+                            nullable: prop_nullable,
+                            deprecated: dep,
+                            rules,
+                        })
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    // Also apply `required` from a parent `allOf` clause onto previously merged fields.
+    if !req_set.is_empty() {
+        for i in 0..fields.len() {
+            if req_set.contains(fields[i].wire_name) {
+                fields[i].required = true
+            }
+        }
+    }
+}
+
+/// Returns `true` if `schema` is purely `type: "null"` (used in OpenAPI 3.1 `anyOf`/`oneOf`).
+priv fn is_pure_null_schema(schema: std.json.Value) -> bool {
+    if schema.get_view("type") is .Some(tv) {
+        if tv.as_str() is .Some(ts) {
+            return ts == "null"
+        }
+    }
+    false
+}
+
+/// Extracts string enum values if `schema` declares a string `enum` list.
+priv fn extract_string_enum_variants(schema: std.json.Value) -> Option<Vec<EnumVariant>> {
+    let .Some(ev) = schema.get_view("enum") else { return .None }
+    match ev {
+        .List { items } => {
+            if items.len() == 0u64 { return .None }
+            let variants: Vec<EnumVariant> = []
+            let used: Set<str> = Set.new<str>()
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if item.is_null() { continue }
+                let .Some(s) = item.as_str() else { return .None }
+                let (raw_name, _) = sanitize_variant_name(s)
+                let blood_name: str = make_unique_ident(raw_name, mut used)
+                let needs_rename: bool = blood_name != s
+                variants.push(EnumVariant {
+                    wire_value: s,
+                    blood_name,
+                    needs_rename,
+                })
+            }
+            if variants.is_empty() { .None } else { .Some(variants) }
+        },
+        _ => .None,
+    }
+}
+
+/// Extracts a `oneOf` or `anyOf` union definition, returning `Option<(Option<str>, Vec<UnionVariant>)>`.
+priv fn extract_union_variants(
+    mut ctx: NormCtx,
+    schema: std.json.Value,
+    owner_hint: str,
+    visited: Set<str>,
+) -> Option<(Option<str>, Vec<UnionVariant>)> {
+    let list_val: Option<std.json.Value> = if schema.get_view("oneOf") is .Some(v) {
+        .Some(v.to_owned())
+    } else if schema.get_view("anyOf") is .Some(v) {
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+    let .Some(lv) = list_val else { return .None }
+    let disc_prop: Option<str> = .None
+    let mapping: Map<str, str> = Map.new<str, str>()
+    if schema.get_view("discriminator") is .Some(dv) {
+        let pn: str = val_get_str(dv, "propertyName")
+        if !pn.is_empty() { disc_prop = .Some(pn) }
+        if dv.get_view("mapping") is .Some(mv) {
+            match mv {
+                .Object { keys, values } => {
+                    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..n {
+                        let k: str = keys.get(i).clone()
+                        let v: str = values.get(i).as_str() ?? ""
+                        if !v.is_empty() {
+                            mapping.insert(v, k)
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    match lv {
+        .List { items } => {
+            let variants: Vec<UnionVariant> = []
+            let used: Set<str> = Set.new<str>()
+            for i in 0..items.len() {
+                let arm: std.json.Value = items.get(i).clone()
+                if is_pure_null_schema(arm) { continue }
+                let ref_s: str = val_get_str(arm, "$$ref")
+                let tag_value: str = if !ref_s.is_empty() {
+                    if mapping.lookup(ref_s) is .Some(mapped) {
+                        mapped
+                    } else if ref_component_name(ref_s, "schemas") is .Some(cname) {
+                        cname
+                    } else {
+                        "Variant${i + 1u64}"
+                    }
+                } else {
+                    let title: str = val_get_str(arm, "title")
+                    if !title.is_empty() { title } else { "Variant${i + 1u64}" }
+                }
+                let arm_hint: str = "${owner_hint}${sanitize_type_name(tag_value)}"
+                let target_ty: TypeRef = resolve_type_ref(mut ctx, arm, arm_hint, visited)
+                let (raw_v, _) = sanitize_variant_name(tag_value)
+                let blood_name: str = make_unique_ident(raw_v, mut used)
+                variants.push(UnionVariant { tag_value, blood_name, target_ty })
+            }
+            if variants.is_empty() { .None } else { .Some((disc_prop, variants)) }
+        },
+        _ => .None,
+    }
+}
+
+/// Checks if `anyOf` or `oneOf` is the OpenAPI 3.1 nullable pattern (`[<T>, {type: "null"}]`).
+priv fn try_unwrap_nullable_union(schema: std.json.Value) -> Option<std.json.Value> {
+    let key: str = if schema.get_view("anyOf") is .Some(_) {
+        "anyOf"
+    } else if schema.get_view("oneOf") is .Some(_) {
+        "oneOf"
+    } else {
+        return .None
+    }
+    let .Some(lv) = schema.get_view(key) else { return .None }
+    match lv {
+        .List { items } => {
+            if items.len() != 2u64 { return .None }
+            let a: std.json.Value = items.get(0u64).clone()
+            let b: std.json.Value = items.get(1u64).clone()
+            if is_pure_null_schema(a) && !is_pure_null_schema(b) { return .Some(b) }
+            if is_pure_null_schema(b) && !is_pure_null_schema(a) { return .Some(a) }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Maps an OpenAPI primitive `type` + `format` + config overrides to a [[TypeRef]].
+priv fn map_primitive_type(cfg: BoapiConfig, ty_str: str, format_str: str) -> Option<TypeRef> {
+    if cfg.find_override("", format_str) is .Some(ov) {
+        return .Some(.Override { blood_type: ov })
+    }
+    match ty_str {
+        "string" => {
+            if format_str == "byte" || format_str == "binary" {
+                .Some(.Bytes)
+            } else {
+                .Some(.Str)
+            }
+        },
+        "integer" => {
+            if format_str == "int32" {
+                .Some(.I32)
+            } else {
+                .Some(.I64)
+            }
+        },
+        "number" => {
+            if format_str == "float" {
+                .Some(.F32)
+            } else {
+                .Some(.F64)
+            }
+        },
+        "boolean" => .Some(.Bool),
+        _ => .None,
+    }
+}
+
+/// Resolves any OpenAPI schema node (referenced or inline) to a Blood [[TypeRef]], hoisting
+/// inline object/enum/union schemas into `ctx.schemas` with deterministic names.
+priv fn resolve_type_ref(
+    mut ctx: NormCtx,
+    schema: std.json.Value,
+    hint: str,
+    visited: Set<str>,
+) -> TypeRef {
+    // 1. `$ref`
+    let ref_s: str = val_get_str(schema, "$$ref")
+    if !ref_s.is_empty() {
+        if ref_component_name(ref_s, "schemas") is .Some(orig_name) {
+            if ctx.cfg.find_override(orig_name, "") is .Some(ov) {
+                return .Override { blood_type: ov }
+            }
+            if ctx.orig_to_blood.lookup(orig_name) is .Some(blood_name) {
+                return .Named { name: blood_name }
+            }
+            // Verify the ref target exists in the document.
+            if resolve_json_pointer(ctx.root, ref_s) is .None {
+                ctx.record_unresolved(ref_s)
+                return .AnyJson
+            }
+            let blood_name: str = sanitize_type_name(orig_name)
+            return .Named { name: blood_name }
+        }
+        // Non-component local pointer: resolve inline with cycle guard.
+        if visited.contains(ref_s) {
+            return .AnyJson
+        }
+        let next_visited: Set<str> = visited.clone()
+        let _ = next_visited.insert(ref_s.clone())
+        match resolve_json_pointer(ctx.root, ref_s) {
+            .Some(target) => return resolve_type_ref(mut ctx, target, hint, next_visited),
+            .None => {
+                ctx.record_unresolved(ref_s)
+                return .AnyJson
+            },
+        }
+    }
+
+    // 2. OpenAPI 3.1 nullable union shorthand `anyOf: [T, {type: "null"}]`
+    if try_unwrap_nullable_union(schema) is .Some(inner_schema) {
+        let inner: TypeRef = resolve_type_ref(mut ctx, inner_schema, hint, visited)
+        return if inner.is_nullable() { inner } else { .Nullable { inner } }
+    }
+
+    let (primary_type, nullable) = extract_type_and_nullable(schema)
+    let format_str: str = val_get_str(schema, "format")
+
+    // 3. String enum (inline)
+    if extract_string_enum_variants(schema) is .Some(variants) {
+        let name: str = ctx.alloc_schema_name(hint)
+        ctx.schemas.push(SchemaDef {
+            name: name.clone(),
+            orig_name: hint.clone(),
+            description: val_get_str(schema, "description"),
+            kind: .StringEnum { variants },
+            deprecated: val_get_bool(schema, "deprecated", false),
+            from_inline: true,
+        })
+        let named: TypeRef = .Named { name }
+        return if nullable { .Nullable { inner: named } } else { named }
+    }
+
+    // 4. `allOf` (inline merged object)
+    if schema.get_view("allOf") is .Some(_) {
+        let name: str = ctx.alloc_schema_name(hint)
+        let fields: Vec<FieldDef> = []
+        let field_index: Map<str, u64> = Map.new<str, u64>()
+        let used_blood: Set<str> = Set.new<str>()
+        let vrefs: Set<str> = visited.clone()
+        collect_object_fields(mut ctx, schema, name, mut fields, mut field_index, mut used_blood, mut vrefs)
+        ctx.schemas.push(SchemaDef {
+            name: name.clone(),
+            orig_name: hint.clone(),
+            description: val_get_str(schema, "description"),
+            kind: .Struct { fields },
+            deprecated: val_get_bool(schema, "deprecated", false),
+            from_inline: true,
+        })
+        let named: TypeRef = .Named { name }
+        return if nullable { .Nullable { inner: named } } else { named }
+    }
+
+    // 5. `oneOf` / `anyOf` (inline tagged union)
+    if schema.get_view("oneOf") is .Some(_) || schema.get_view("anyOf") is .Some(_) {
+        if extract_union_variants(mut ctx, schema, hint, visited) is .Some((disc, variants)) {
+            let name: str = ctx.alloc_schema_name(hint)
+            ctx.schemas.push(SchemaDef {
+                name: name.clone(),
+                orig_name: hint.clone(),
+                description: val_get_str(schema, "description"),
+                kind: .Union { discriminator: disc, variants },
+                deprecated: val_get_bool(schema, "deprecated", false),
+                from_inline: true,
+            })
+            let named: TypeRef = .Named { name }
+            return if nullable { .Nullable { inner: named } } else { named }
+        }
+    }
+
+    // 6. Array
+    if primary_type == "array" || schema.get_view("items") is .Some(_) {
+        let item_ty: TypeRef = if schema.get_view("items") is .Some(iv) {
+            resolve_type_ref(mut ctx, iv.clone(), "${hint}Item", visited)
+        } else {
+            .AnyJson
+        }
+        let arr: TypeRef = .Array { item: item_ty }
+        return if nullable { .Nullable { inner: arr } } else { arr }
+    }
+
+    // 7. Object with properties vs map (`additionalProperties`)
+    let has_props: bool = schema.get_view("properties") is .Some(_)
+    if primary_type == "object" || has_props {
+        if has_props {
+            let name: str = ctx.alloc_schema_name(hint)
+            let fields: Vec<FieldDef> = []
+            let field_index: Map<str, u64> = Map.new<str, u64>()
+            let used_blood: Set<str> = Set.new<str>()
+            let vrefs: Set<str> = visited.clone()
+            collect_object_fields(mut ctx, schema, name, mut fields, mut field_index, mut used_blood, mut vrefs)
+            ctx.schemas.push(SchemaDef {
+                name: name.clone(),
+                orig_name: hint.clone(),
+                description: val_get_str(schema, "description"),
+                kind: .Struct { fields },
+                deprecated: val_get_bool(schema, "deprecated", false),
+                from_inline: true,
+            })
+            let named: TypeRef = .Named { name }
+            return if nullable { .Nullable { inner: named } } else { named }
+        }
+        if schema.get_view("additionalProperties") is .Some(ap) {
+            let val_ty: TypeRef = match ap {
+                .Bool { value } => if value { .AnyJson } else { .AnyJson },
+                .Object { .. } => resolve_type_ref(mut ctx, ap.clone(), "${hint}Value", visited),
+                _ => .AnyJson,
+            }
+            let mp: TypeRef = .Map { value: val_ty }
+            return if nullable { .Nullable { inner: mp } } else { mp }
+        }
+        let free_map: TypeRef = .Map { value: .AnyJson }
+        return if nullable { .Nullable { inner: free_map } } else { free_map }
+    }
+
+    // 8. Primitives + formats + overrides
+    if map_primitive_type(ctx.cfg, primary_type, format_str) is .Some(prim) {
+        return if nullable { .Nullable { inner: prim } } else { prim }
+    }
+
+    // Untyped schema fallback -> std.json.Value
+    if primary_type.is_empty() && !nullable {
+        ctx.untyped_paths.push(hint.clone())
+    }
+    if nullable { .Nullable { inner: .AnyJson } } else { .AnyJson }
+}
+
+/// Normalizes a top-level named schema from `components.schemas.<orig_name>`.
+priv fn normalize_component_schema(
+    mut ctx: NormCtx,
+    orig_name: str,
+    blood_name: str,
+    schema: std.json.Value,
+) {
+    // Skip schemas explicitly overridden to an existing Blood type.
+    if ctx.cfg.find_override(orig_name, "") is .Some(_) {
+        return
+    }
+    let desc: str = val_get_str(schema, "description")
+    let dep: bool = val_get_bool(schema, "deprecated", false)
+    let visited: Set<str> = Set.new<str>()
+    let _ = visited.insert("#/components/schemas/${orig_name}")
+
+    // 1. String enum
+    if extract_string_enum_variants(schema) is .Some(variants) {
+        ctx.schemas.push(SchemaDef {
+            name: blood_name.clone(),
+            orig_name: orig_name.clone(),
+            description: desc,
+            kind: .StringEnum { variants },
+            deprecated: dep,
+        })
+        return
+    }
+
+    // 2. `allOf` merged struct
+    if schema.get_view("allOf") is .Some(_) {
+        let fields: Vec<FieldDef> = []
+        let field_index: Map<str, u64> = Map.new<str, u64>()
+        let used_blood: Set<str> = Set.new<str>()
+        collect_object_fields(mut ctx, schema, blood_name, mut fields, mut field_index, mut used_blood, mut visited)
+        ctx.schemas.push(SchemaDef {
+            name: blood_name.clone(),
+            orig_name: orig_name.clone(),
+            description: desc,
+            kind: .Struct { fields },
+            deprecated: dep,
+        })
+        return
+    }
+
+    // 3. `oneOf` / `anyOf` union (unless pure nullable wrapper)
+    if (schema.get_view("oneOf") is .Some(_) || schema.get_view("anyOf") is .Some(_))
+        && try_unwrap_nullable_union(schema) is .None
+    {
+        if extract_union_variants(mut ctx, schema, blood_name, visited) is .Some((disc, variants)) {
+            ctx.schemas.push(SchemaDef {
+                name: blood_name.clone(),
+                orig_name: orig_name.clone(),
+                description: desc,
+                kind: .Union { discriminator: disc, variants },
+                deprecated: dep,
+            })
+            return
+        }
+    }
+
+    // 4. Object with properties (or empty object)
+    let (primary_type, _) = extract_type_and_nullable(schema)
+    if schema.get_view("properties") is .Some(_)
+        || (primary_type == "object" && schema.get_view("additionalProperties") is .None)
+    {
+        let fields: Vec<FieldDef> = []
+        let field_index: Map<str, u64> = Map.new<str, u64>()
+        let used_blood: Set<str> = Set.new<str>()
+        collect_object_fields(mut ctx, schema, blood_name, mut fields, mut field_index, mut used_blood, mut visited)
+        ctx.schemas.push(SchemaDef {
+            name: blood_name.clone(),
+            orig_name: orig_name.clone(),
+            description: desc,
+            kind: .Struct { fields },
+            deprecated: dep,
+        })
+        return
+    }
+
+    // 5. Type alias (primitive, array, map, or `$ref` alias)
+    let target: TypeRef = resolve_type_ref(mut ctx, schema, "${blood_name}Inner", visited)
+    ctx.schemas.push(SchemaDef {
+        name: blood_name.clone(),
+        orig_name: orig_name.clone(),
+        description: desc,
+        kind: .Alias { target },
+        deprecated: dep,
+    })
+}
+
+/// Normalizes an OpenAPI parameter object (resolving `$ref` if needed).
+priv fn normalize_param(
+    mut ctx: NormCtx,
+    raw_param: std.json.Value,
+    op_hint: str,
+) -> Option<ParamDef> {
+    let visited: Set<str> = Set.new<str>()
+    let p: std.json.Value = follow_ref(mut ctx, raw_param, mut visited)
+    let wire_name: str = val_get_str(p, "name")
+    let in_str: str = val_get_str(p, "in")
+    if wire_name.is_empty() { return .None }
+    let .Some(location) = ParamLocation.parse(in_str) else { return .None }
+    let required: bool = match location {
+        .Path => true,
+        _ => val_get_bool(p, "required", false),
+    }
+    let desc: str = val_get_str(p, "description")
+    let dep: bool = val_get_bool(p, "deprecated", false)
+    let ty: TypeRef = if p.get_view("schema") is .Some(sv) {
+        let hint: str = "${op_hint}${sanitize_type_name(wire_name)}"
+        resolve_type_ref(mut ctx, sv.clone(), hint, Set.new<str>())
+    } else {
+        .Str
+    }
+    let (blood_name, _) = sanitize_field_name(wire_name)
+    .Some(ParamDef { wire_name, blood_name, location, ty, required, description: desc, deprecated: dep })
+}
+
+/// Picks the preferred media type entry from a `content` map (`application/json` first, then
+/// `application/problem+json`, then any `+json`, then `text/plain`, then `application/octet-stream`,
+/// then the first entry).
+priv fn select_media_content(content: std.json.Value) -> Option<(str, std.json.Value)> {
+    let preferred: Vec<str> = [
+        "application/json",
+        "application/problem+json",
+        "text/plain",
+        "application/octet-stream",
+    ]
+    for mt in preferred {
+        if content.get_view(mt) is .Some(entry) {
+            return .Some((mt.clone(), entry.to_owned()))
+        }
+    }
+    match content {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k.contains("json") {
+                    return .Some((k, values.get(i).clone()))
+                }
+            }
+            if n > 0u64 {
+                return .Some((keys.get(0u64).clone(), values.get(0u64).clone()))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Parses security schemes from `components.securitySchemes`.
+priv fn parse_security_schemes(root: std.json.Value) -> Vec<SecuritySchemeDef> {
+    let out: Vec<SecuritySchemeDef> = []
+    let .Some(comps) = root.get_view("components") else { return out }
+    let .Some(schemes) = comps.get_view("securitySchemes") else { return out }
+    match schemes {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let name: str = keys.get(i).clone()
+                let sv: std.json.Value = values.get(i).clone()
+                let stype: str = val_get_str(sv, "type")
+                let desc: str = val_get_str(sv, "description")
+                let kind: SecuritySchemeKind = match stype {
+                    "http" => {
+                        let scheme: str = std.text.ascii_lower_str(val_get_str(sv, "scheme"))
+                        if scheme == "basic" {
+                            .HttpBasic
+                        } else {
+                            .HttpBearer
+                        }
+                    },
+                    "apiKey" => {
+                        let key_name: str = val_get_str(sv, "name")
+                        let loc: str = val_get_str(sv, "in")
+                        match loc {
+                            "query" => .ApiKeyQuery { query_name: key_name },
+                            "cookie" => .ApiKeyCookie { cookie_name: key_name },
+                            _ => .ApiKeyHeader { header_name: key_name },
+                        }
+                    },
+                    "oauth2" => .OAuth2,
+                    "openIdConnect" => .OpenIdConnect,
+                    _ => .Other { kind_name: stype },
+                }
+                out.push(SecuritySchemeDef { name, kind, description: desc })
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+/// Synthesizes a deterministic operationId when an operation omits `operationId`.
+priv fn synthesize_operation_id(method: HttpMethod, path: str) -> str {
+    let m: str = method.attr_name()
+    let cleaned: str = path.replace("{", "by_").replace("}", "")
+    let words: Vec<str> = split_words(cleaned)
+    if words.is_empty() {
+        return "${m}_root"
+    }
+    "${m}_${std.text.join(words, "_")}"
+}
+
+/// Extracts security requirement scheme names from an OpenAPI `security` array.
+priv fn extract_security_names(node: std.json.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    let .Some(sec) = node.get_view("security") else { return names }
+    match sec {
+        .List { items } => {
+            for i in 0..items.len() {
+                match items.get(i) {
+                    .Object { keys, .. } => {
+                        for j in 0..keys.len() {
+                            names.push(keys.get(j).clone())
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    names
+}
+
+/// Loads and normalizes an OpenAPI 3.0 or 3.1 document (YAML or JSON) into [[ApiSpec]].
+pub fn load_spec(text: str, filename: str, cfg: BoapiConfig) -> ApiSpec fails { SpecError } {
+    let root: std.json.Value = parse_spec_value(text, filename)?
+    if !(root is .Object { .. }) {
+        fail SpecError.InvalidSpec { message: "OpenAPI root document must be an object/mapping" }
+    }
+
+    let openapi_raw: str = val_get_str(root, "openapi")
+    if openapi_raw.is_empty() {
+        let swagger: str = val_get_str(root, "swagger")
+        if !swagger.is_empty() {
+            fail SpecError.UnsupportedVersion { found: "swagger ${swagger}" }
+        }
+        fail SpecError.InvalidSpec { message: "missing required `openapi` version field" }
+    }
+    let version: OpenApiVersion = if openapi_raw.starts_with("3.0") {
+        .V30
+    } else if openapi_raw.starts_with("3.1") {
+        .V31
+    } else {
+        fail SpecError.UnsupportedVersion { found: openapi_raw }
+    }
+
+    let title: str = ""
+    let api_version: str = ""
+    let description: str = ""
+    if root.get_view("info") is .Some(info) {
+        title = val_get_str(info, "title")
+        api_version = val_get_str(info, "version")
+        description = val_get_str(info, "description")
+    }
+
+    let servers: Vec<ServerDef> = []
+    if root.get_view("servers") is .Some(svs) {
+        match svs {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let s: std.json.Value = items.get(i).clone()
+                    let url: str = val_get_str(s, "url")
+                    if !url.is_empty() {
+                        servers.push(ServerDef {
+                            url,
+                            description: val_get_str(s, "description"),
+                        })
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    let ctx: NormCtx = NormCtx { root: root.clone(), cfg: cfg.clone(), version }
+
+    // Pass 1: reserve deterministic Blood names for all `components.schemas`.
+    let comp_schema_order: Vec<(str, str, std.json.Value)> = []
+    if root.get_view("components") is .Some(comps) {
+        if comps.get_view("schemas") is .Some(schemas_obj) {
+            match schemas_obj {
+                .Object { keys, values } => {
+                    let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                    for i in 0..n {
+                        let orig_name: str = keys.get(i).clone()
+                        let blood_name: str = ctx.alloc_schema_name(orig_name)
+                        ctx.orig_to_blood.insert(orig_name.clone(), blood_name.clone())
+                        comp_schema_order.push((orig_name, blood_name, values.get(i).clone()))
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
+    // Pass 2: normalize all component schemas.
+    for entry in comp_schema_order {
+        normalize_component_schema(mut ctx, entry.0, entry.1, entry.2)
+    }
+
+    // Pass 3: normalize paths & operations.
+    let operations: Vec<OperationDef> = []
+    let seen_op_ids: Set<str> = Set.new<str>()
+    let dup_op_ids: Vec<str> = []
+    let used_method_names: Set<str> = Set.new<str>()
+    let root_security: Vec<str> = extract_security_names(root)
+
+    if root.get_view("paths") is .Some(paths_obj) {
+        match paths_obj {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let path_str: str = keys.get(i).clone()
+                    let path_item_raw: std.json.Value = values.get(i).clone()
+                    let pvis: Set<str> = Set.new<str>()
+                    let path_item: std.json.Value = follow_ref(mut ctx, path_item_raw, mut pvis)
+
+                    // Collect path-level shared parameters.
+                    let path_params: Vec<std.json.Value> = []
+                    if path_item.get_view("parameters") is .Some(pp) {
+                        match pp {
+                            .List { items } => {
+                                for j in 0..items.len() {
+                                    path_params.push(items.get(j).clone())
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+
+                    match path_item {
+                        .Object { keys: mkeys, values: mvals } => {
+                            let mn: u64 = std.num.min<u64>(mkeys.len(), mvals.len())
+                            for j in 0..mn {
+                                let mkey: str = mkeys.get(j).clone()
+                                let .Some(method) = HttpMethod.parse(mkey) else { continue }
+                                let op_val: std.json.Value = mvals.get(j).clone()
+
+                                let raw_op_id: str = val_get_str(op_val, "operationId")
+                                let has_explicit_id: bool = !raw_op_id.is_empty()
+                                let op_id: str = if has_explicit_id {
+                                    raw_op_id
+                                } else {
+                                    synthesize_operation_id(method, path_str)
+                                }
+                                if has_explicit_id && !seen_op_ids.insert(op_id.clone()) {
+                                    dup_op_ids.push(op_id.clone())
+                                }
+                                let blood_name: str = make_unique_ident(
+                                    sanitize_method_name(op_id),
+                                    mut used_method_names,
+                                )
+                                let op_hint: str = sanitize_type_name(op_id)
+
+                                // Merge path-level + operation-level parameters (op wins on same wire_name+in).
+                                let params: Vec<ParamDef> = []
+                                let param_keys: Map<str, u64> = Map.new<str, u64>()
+                                for rp in path_params {
+                                    if normalize_param(mut ctx, rp, op_hint) is .Some(pd) {
+                                        let pk: str = "${pd.location.as_str()}:${pd.wire_name}"
+                                        param_keys.insert(pk, params.len())
+                                        params.push(pd)
+                                    }
+                                }
+                                if op_val.get_view("parameters") is .Some(opp) {
+                                    match opp {
+                                        .List { items } => {
+                                            for k in 0..items.len() {
+                                                if normalize_param(mut ctx, items.get(k).clone(), op_hint) is .Some(pd) {
+                                                    let pk: str = "${pd.location.as_str()}:${pd.wire_name}"
+                                                    if param_keys.lookup(pk) is .Some(idx) {
+                                                        params[idx] = pd
+                                                    } else {
+                                                        param_keys.insert(pk, params.len())
+                                                        params.push(pd)
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        _ => (),
+                                    }
+                                }
+                                // Deduplicate Blood parameter names within the operation.
+                                let used_pnames: Set<str> = Set.new<str>()
+                                for k in 0..params.len() {
+                                    params[k].blood_name = make_unique_ident(params[k].blood_name, mut used_pnames)
+                                }
+
+                                // Request body
+                                let req_body: Option<RequestBodyDef> = .None
+                                if op_val.get_view("requestBody") is .Some(rb_raw) {
+                                    let rvis: Set<str> = Set.new<str>()
+                                    let rb: std.json.Value = follow_ref(mut ctx, rb_raw.clone(), mut rvis)
+                                    let rb_req: bool = val_get_bool(rb, "required", true)
+                                    let rb_desc: str = val_get_str(rb, "description")
+                                    if rb.get_view("content") is .Some(content) {
+                                        if select_media_content(content.clone()) is .Some((ct, media)) {
+                                            let ty: TypeRef = if media.get_view("schema") is .Some(sv) {
+                                                resolve_type_ref(mut ctx, sv.clone(), "${op_hint}Request", Set.new<str>())
+                                            } else if ct == "application/octet-stream" {
+                                                .Bytes
+                                            } else {
+                                                .AnyJson
+                                            }
+                                            req_body = .Some(RequestBodyDef {
+                                                content_type: ct,
+                                                ty,
+                                                required: rb_req,
+                                                description: rb_desc,
+                                            })
+                                        }
+                                    }
+                                }
+
+                                // Responses
+                                let responses: Vec<ResponseDef> = []
+                                let success_status: u16 = 200u16
+                                let found_success: bool = false
+                                let success_ty: Option<TypeRef> = .None
+                                if op_val.get_view("responses") is .Some(resps) {
+                                    match resps {
+                                        .Object { keys: rkeys, values: rvals } => {
+                                            let rn: u64 = std.num.min<u64>(rkeys.len(), rvals.len())
+                                            for k in 0..rn {
+                                                let st_key: str = rkeys.get(k).clone()
+                                                let resp_raw: std.json.Value = rvals.get(k).clone()
+                                                let qvis: Set<str> = Set.new<str>()
+                                                let resp_v: std.json.Value = follow_ref(mut ctx, resp_raw, mut qvis)
+                                                let parsed_st: Option<u64> = try std.num.parse_u64(st_key)
+                                                let st_code: Option<u16> = match parsed_st {
+                                                    .Some(n_code) => if n_code >= 100u64 && n_code <= 599u64 {
+                                                        .Some(n_code.to_u16())
+                                                    } else {
+                                                        .None
+                                                    },
+                                                    .None => .None,
+                                                }
+                                                let rdesc: str = val_get_str(resp_v, "description")
+                                                let rct: str = ""
+                                                let rty: Option<TypeRef> = .None
+                                                if resp_v.get_view("content") is .Some(content) {
+                                                    if select_media_content(content.clone()) is .Some((ct, media)) {
+                                                        rct = ct.clone()
+                                                        if media.get_view("schema") is .Some(sv) {
+                                                            let rhint: str = if st_key.starts_with("2") {
+                                                                "${op_hint}Response"
+                                                            } else {
+                                                                "${op_hint}${st_key}Response"
+                                                            }
+                                                            rty = .Some(resolve_type_ref(mut ctx, sv.clone(), rhint, Set.new<str>()))
+                                                        } else if ct == "application/octet-stream" {
+                                                            rty = .Some(.Bytes)
+                                                        } else if ct == "text/plain" {
+                                                            rty = .Some(.Str)
+                                                        }
+                                                    }
+                                                }
+                                                if !found_success {
+                                                    if st_code is .Some(code) && code >= 200u16 && code < 300u16 {
+                                                        found_success = true
+                                                        success_status = code
+                                                        success_ty = rty.clone()
+                                                    }
+                                                }
+                                                responses.push(ResponseDef {
+                                                    status: st_key,
+                                                    status_code: st_code,
+                                                    content_type: rct,
+                                                    ty: rty,
+                                                    description: rdesc,
+                                                })
+                                            }
+                                        },
+                                        _ => (),
+                                    }
+                                }
+
+                                // Tags
+                                let op_tags: Vec<str> = []
+                                if op_val.get_view("tags") is .Some(tv) {
+                                    match tv {
+                                        .List { items } => {
+                                            for k in 0..items.len() {
+                                                if items.get(k).as_str() is .Some(ts) {
+                                                    if !ts.is_empty() { op_tags.push(ts) }
+                                                }
+                                            }
+                                        },
+                                        _ => (),
+                                    }
+                                }
+
+                                let op_sec: Vec<str> = if op_val.get_view("security") is .Some(_) {
+                                    extract_security_names(op_val)
+                                } else {
+                                    root_security.clone()
+                                }
+
+                                operations.push(OperationDef {
+                                    operation_id: op_id,
+                                    has_explicit_id,
+                                    blood_name,
+                                    method,
+                                    path: path_str.clone(),
+                                    summary: val_get_str(op_val, "summary"),
+                                    description: val_get_str(op_val, "description"),
+                                    tags: op_tags,
+                                    params,
+                                    request_body: req_body,
+                                    responses,
+                                    success_status,
+                                    success_ty,
+                                    deprecated: val_get_bool(op_val, "deprecated", false),
+                                    security_names: op_sec,
+                                })
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+
+    // Pass 4: Build tag groups (declared tags first, then discovered operation tags).
+    let tag_groups: Vec<TagGroup> = []
+    let tag_index: Map<str, u64> = Map.new<str, u64>()
+    let used_tag_methods: Set<str> = Set.new<str>()
+    if root.get_view("tags") is .Some(tlist) {
+        match tlist {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let tv: std.json.Value = items.get(i).clone()
+                    let tname: str = val_get_str(tv, "name")
+                    if tname.is_empty() || tag_index.contains(tname) { continue }
+                    let idx: u64 = tag_groups.len()
+                    tag_index.insert(tname.clone(), idx)
+                    let mname: str = make_unique_ident(sanitize_method_name(tname), mut used_tag_methods)
+                    tag_groups.push(TagGroup {
+                        name: tname.clone(),
+                        blood_name: sanitize_type_name(tname),
+                        method_name: mname,
+                        description: val_get_str(tv, "description"),
+                    })
+                }
+            },
+            _ => (),
+        }
+    }
+    for op_i in 0..operations.len() {
+        let tname: str = if operations[op_i].tags.is_empty() {
+            "default"
+        } else {
+            operations[op_i].tags[0u64].clone()
+        }
+        if tag_index.lookup(tname) is .Some(idx) {
+            tag_groups[idx].operation_indices.push(op_i)
+        } else {
+            let idx: u64 = tag_groups.len()
+            tag_index.insert(tname.clone(), idx)
+            let mname: str = make_unique_ident(sanitize_method_name(tname), mut used_tag_methods)
+            tag_groups.push(TagGroup {
+                name: tname.clone(),
+                blood_name: sanitize_type_name(tname),
+                method_name: mname,
+                operation_indices: [op_i],
+            })
+        }
+    }
+    // Keep only non-empty tag groups.
+    let active_tags: Vec<TagGroup> = []
+    for tg in tag_groups {
+        if !tg.operation_indices.is_empty() {
+            active_tags.push(tg.clone())
+        }
+    }
+
+    ApiSpec {
+        openapi_raw,
+        version,
+        title,
+        api_version,
+        description,
+        servers,
+        schemas: ctx.schemas,
+        operations,
+        security_schemes: parse_security_schemes(root),
+        tags: active_tags,
+        unresolved_refs: ctx.unresolved_refs,
+        duplicate_operation_ids: dup_op_ids,
+        untyped_schema_paths: ctx.untyped_paths,
+    }
+}

@@ -1,0 +1,720 @@
+/// CLI command parsing, execution, and structured JSON/human output for `boapi`.
+namespace boapi;
+
+priv const HELP_TEXT: str = """
+boapi 0.1.0 — Spec-first OpenAPI 3.0 & 3.1 to Blood code generator
+
+Usage:
+  boapi init [--dir DIR] [--force]
+  boapi generate [--config FILE | --spec FILE --out DIR] [--namespace NS] [--mode all|models|server|sdk] [--service-name NAME] [--prune] [--json]
+  boapi check [--config FILE | --spec FILE --out DIR] [--namespace NS] [--mode all|models|server|sdk] [--json]
+  boapi lint [--config FILE | --spec FILE] [--strict] [--json]
+  boapi diff <old-spec> <new-spec> [--json]
+  boapi inspect [--config FILE | --spec FILE] [--namespace NS] [--service-name NAME] [--json]
+  boapi version
+  boapi --help
+
+Exit codes:
+  0  Success / clean check / no breaking changes
+  1  Drift detected (`check`), lint errors (`lint`), or breaking changes (`diff`)
+  2  Invalid usage, configuration error, I/O error, or spec parse failure
+"""
+
+priv const SAMPLE_OPENAPI_YAML: str = """
+openapi: 3.1.0
+info:
+  title: Sample API
+  version: 0.1.0
+  description: Starter OpenAPI 3.1 specification scaffolded by boapi.
+servers:
+  - url: http://localhost:8080
+    description: Local development server
+tags:
+  - name: items
+    description: Item catalog operations
+paths:
+  /items:
+    get:
+      operationId: listItems
+      summary: List all items
+      tags: [items]
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+      responses:
+        '200':
+          description: A list of items
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $$ref: '#/components/schemas/Item'
+        '500':
+          description: Internal error
+    post:
+      operationId: createItem
+      summary: Create an item
+      tags: [items]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $$ref: '#/components/schemas/CreateItemRequest'
+      responses:
+        '201':
+          description: Created item
+          content:
+            application/json:
+              schema:
+                $$ref: '#/components/schemas/Item'
+        '400':
+          description: Invalid input
+  /items/{id}:
+    get:
+      operationId: getItem
+      summary: Fetch one item by ID
+      tags: [items]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Item found
+          content:
+            application/json:
+              schema:
+                $$ref: '#/components/schemas/Item'
+        '404':
+          description: Item not found
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    ItemStatus:
+      type: string
+      description: Lifecycle status of an item.
+      enum:
+        - active
+        - archived
+    Item:
+      type: object
+      description: A catalog item.
+      required:
+        - id
+        - name
+        - status
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        status:
+          $$ref: '#/components/schemas/ItemStatus'
+        notes:
+          type: [string, 'null']
+    CreateItemRequest:
+      type: object
+      description: Payload for creating an item.
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        notes:
+          type: string
+"""
+
+/// Captured CLI invocation result for both `main()` and in-memory tests.
+@derive(Eq, Show)
+pub struct Outcome {
+    pub code: u8,
+    pub stdout: str = "",
+    pub stderr: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+priv struct GenerateJsonResult {
+    priv out_dir: str,
+    priv spec: str,
+    priv written: Vec<str>,
+    priv unchanged: Vec<str>,
+    priv pruned: Vec<str>,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CheckJsonResult {
+    priv ok: bool,
+    priv out_dir: str,
+    priv issues: Vec<str>,
+}
+
+priv enum CliError {
+    Usage { message: str },
+    Runtime { message: str },
+}
+
+priv fn cli_usage(message: str) -> CliError {
+    CliError.Usage { message: message.clone() }
+}
+
+priv fn cli_err(message: str) -> CliError {
+    CliError.Runtime { message: message.clone() }
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    if base.is_empty() || base == "." {
+        child.clone()
+    } else if child.starts_with("/") {
+        child.clone()
+    } else {
+        std.path.join(base, child)
+    }
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    if std.path.parent_view_in(std.path.host_flavor(), path) is .Some(p) && !p.is_empty() {
+        return p.to_owned()
+    }
+    "."
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cli_err("boapi: cannot read '${path}': ${kind}"),
+        std.Malformed { .. } => fail cli_err("boapi: '${path}' is not valid UTF-8"),
+    }
+}
+
+priv fn read_optional_file(path: str) -> Option<str> needs { std.sys.Fs } fails { CliError } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound {
+            .None
+        } else {
+            fail cli_err("boapi: cannot read '${path}': ${kind}")
+        },
+        std.Malformed { .. } => fail cli_err("boapi: '${path}' is not valid UTF-8"),
+    }
+}
+
+priv fn write_text_file(path: str, content: str) needs { std.sys.Fs } fails { CliError } {
+    let bytes: Vec<u8> = std.bytes.of_str(content)
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cli_err("boapi: cannot write '${path}': ${kind}"),
+    }
+}
+
+priv fn ensure_dir(dir: str) needs { std.sys.Fs } fails { CliError } {
+    if dir.is_empty() || dir == "." { return }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cli_err("boapi: cannot create directory '${dir}': ${kind}"),
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } fails { CliError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail cli_err("boapi: cannot check '${path}': ${kind}"),
+    }
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs } fails { CliError } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is std.sys.IoKind.NotFound) {
+                fail cli_err("boapi: cannot remove '${path}': ${kind}")
+            }
+        },
+    }
+}
+
+priv fn next_flag_val(args: Vec<str>, mut i: u64, flag: str) -> str fails { CliError } {
+    if i + 1u64 >= args.len() {
+        fail cli_usage("boapi: ${flag} requires a value")
+    }
+    let v: str = args[i + 1u64].clone()
+    i += 2u64
+    v
+}
+
+/// Loads [[BoapiConfig]] from `--config FILE`, default `boapi.toml` (when present and `--spec`
+/// is omitted), or CLI overrides. Returns `(cfg, base_dir)` where relative `spec`/`out` paths
+/// resolve against `base_dir`.
+priv fn resolve_config_and_spec(
+    config_opt: Option<str>,
+    spec_opt: Option<str>,
+    out_opt: Option<str>,
+    ns_opt: Option<str>,
+    mode_opt: Option<str>,
+    svc_opt: Option<str>,
+) -> (BoapiConfig, str, str) needs { std.sys.Fs } fails { CliError } {
+    let cfg: BoapiConfig = BoapiConfig {}
+    let base_dir: str = "."
+    let loaded_from_config: bool = false
+
+    match config_opt {
+        .Some(cpath) => {
+            let text: str = read_text_file(cpath)?
+            cfg = try {
+                parse_config(text)?
+            } catch {
+                e => fail cli_err("boapi: ${e.describe()}"),
+            }
+            base_dir = parent_dir_of(cpath)
+            loaded_from_config = true
+        },
+        .None => {
+            if spec_opt is .None && file_exists("boapi.toml")? {
+                let text: str = read_text_file("boapi.toml")?
+                cfg = try {
+                    parse_config(text)?
+                } catch {
+                    e => fail cli_err("boapi: ${e.describe()}"),
+                }
+                loaded_from_config = true
+            }
+        },
+    }
+
+    let spec_fs_path: str = match spec_opt {
+        .Some(sp) => {
+            cfg.spec = sp.clone()
+            sp.clone()
+        },
+        .None => {
+            if !loaded_from_config {
+                fail cli_usage("boapi: provide --config FILE, --spec FILE, or create boapi.toml")
+            }
+            join_path(base_dir, cfg.spec)
+        },
+    }
+    let out_fs_path: str = match out_opt {
+        .Some(op) => {
+            cfg.out = op.clone()
+            op.clone()
+        },
+        .None => join_path(base_dir, cfg.out),
+    }
+    if ns_opt is .Some(ns) { cfg.namespace_name = ns.clone() }
+    if svc_opt is .Some(sv) { cfg.service_name = sv.clone() }
+    if mode_opt is .Some(m) {
+        let .Some(parsed_m) = GenMode.parse(m) else {
+            fail cli_usage("boapi: unknown --mode '${m}' (expected all, models, server, or sdk)")
+        }
+        cfg.mode = parsed_m
+    }
+    (cfg, spec_fs_path, out_fs_path)
+}
+
+priv fn load_spec_from_path(spec_path: str, cfg: BoapiConfig) -> (ApiSpec, str) needs { std.sys.Fs } fails { CliError } {
+    let text: str = read_text_file(spec_path)?
+    let spec: ApiSpec = try {
+        load_spec(text, spec_path, cfg)?
+    } catch {
+        e => fail cli_err("boapi: ${e.describe()}"),
+    }
+    (spec, text)
+}
+
+// ── Subcommands ─────────────────────────────────────────────────────────────────────────────
+
+priv fn cmd_init(args: Vec<str>) -> Outcome needs { std.sys.Fs } fails { CliError } {
+    let dir: str = "."
+    let force: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--dir" {
+            dir = next_flag_val(args, mut i, "--dir")?
+        } else if a == "--force" {
+            force = true
+            i += 1u64
+        } else {
+            fail cli_usage("boapi init: unknown option '${a}'")
+        }
+    }
+    ensure_dir(dir)?
+    let cfg_path: str = join_path(dir, "boapi.toml")
+    let spec_path: str = join_path(dir, "openapi.yaml")
+    if !force && (file_exists(cfg_path)? || file_exists(spec_path)?) {
+        fail cli_err("boapi init: boapi.toml or openapi.yaml already exists (pass --force to overwrite)")
+    }
+    write_text_file(cfg_path, default_config_toml())?
+    write_text_file(spec_path, SAMPLE_OPENAPI_YAML)?
+    Outcome {
+        code: 0u8,
+        stdout: "initialized ${cfg_path} and ${spec_path}\nNext: run `boapi generate` to emit Blood models, server contract, and SDK.\n",
+    }
+}
+
+priv fn cmd_generate(args: Vec<str>) -> Outcome needs { std.sys.Fs } fails { CliError } {
+    let config_opt: Option<str> = .None
+    let spec_opt: Option<str> = .None
+    let out_opt: Option<str> = .None
+    let ns_opt: Option<str> = .None
+    let mode_opt: Option<str> = .None
+    let svc_opt: Option<str> = .None
+    let prune: bool = false
+    let json_out: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--config" || a == "-c" {
+            config_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--spec" {
+            spec_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--out" {
+            out_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--namespace" {
+            ns_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--mode" {
+            mode_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--service-name" {
+            svc_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--prune" {
+            prune = true
+            i += 1u64
+        } else if a == "--json" {
+            json_out = true
+            i += 1u64
+        } else {
+            fail cli_usage("boapi generate: unknown option '${a}'")
+        }
+    }
+
+    let (cfg, spec_path, out_dir) = resolve_config_and_spec(
+        config_opt, spec_opt, out_opt, ns_opt, mode_opt, svc_opt,
+    )?
+    let (spec, spec_text) = load_spec_from_path(spec_path, cfg)?
+    let artifacts: Vec<GeneratedArtifact> = build_artifacts(spec, cfg)
+    let spec_sha: str = sha256_text(spec_text)
+
+    // Read existing manifest (if present) for safe pruning.
+    let manifest_path: str = join_path(out_dir, MANIFEST_FILE)
+    let prev_entries: Vec<ManifestEntry> = match read_optional_file(manifest_path)? {
+        .Some(mt) => try {
+            parse_manifest(mt)?
+        } catch {
+            e => fail cli_err("boapi: ${e.describe()}"),
+        },
+        .None => [],
+    }
+
+    ensure_dir(out_dir)?
+
+    let new_set: Set<str> = Set.new<str>()
+    let written: Vec<str> = []
+    let unchanged: Vec<str> = []
+    for a in artifacts {
+        if !is_safe_output_path(a.rel_path) {
+            fail cli_err("boapi: unsafe generated output path '${a.rel_path}'")
+        }
+        let _ = new_set.insert(a.rel_path.clone())
+        let full: str = join_path(out_dir, a.rel_path)
+        let prev_content: Option<str> = read_optional_file(full)?
+        if prev_content is .Some(pc) && pc == a.content {
+            unchanged.push(a.rel_path.clone())
+        } else {
+            write_text_file(full, a.content)?
+            written.push(a.rel_path.clone())
+        }
+    }
+
+    let pruned: Vec<str> = []
+    if prune {
+        for pe in prev_entries {
+            if !new_set.contains(pe.rel_path) {
+                let stale: str = join_path(out_dir, pe.rel_path)
+                remove_file(stale)?
+                pruned.push(pe.rel_path.clone())
+            }
+        }
+    }
+
+    let manifest_text: str = format_manifest(cfg.spec, spec_sha, artifacts)
+    write_text_file(manifest_path, manifest_text)?
+
+    if json_out {
+        let res: GenerateJsonResult = GenerateJsonResult {
+            out_dir,
+            spec: spec_path,
+            written,
+            unchanged,
+            pruned,
+        }
+        return Outcome { code: 0u8, stdout: "${std.json.encode(res)}\n" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("generated ${artifacts.len()} file(s) in ${out_dir} (${written.len()} written, ${unchanged.len()} unchanged")
+    if !pruned.is_empty() {
+        out.push_str(", ${pruned.len()} pruned")
+    }
+    out.push_str(")\n")
+    Outcome { code: 0u8, stdout: out.to_str() ?? "" }
+}
+
+priv fn cmd_check(args: Vec<str>) -> Outcome needs { std.sys.Fs } fails { CliError } {
+    let config_opt: Option<str> = .None
+    let spec_opt: Option<str> = .None
+    let out_opt: Option<str> = .None
+    let ns_opt: Option<str> = .None
+    let mode_opt: Option<str> = .None
+    let svc_opt: Option<str> = .None
+    let json_out: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--config" || a == "-c" {
+            config_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--spec" {
+            spec_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--out" {
+            out_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--namespace" {
+            ns_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--mode" {
+            mode_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--service-name" {
+            svc_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--json" {
+            json_out = true
+            i += 1u64
+        } else {
+            fail cli_usage("boapi check: unknown option '${a}'")
+        }
+    }
+
+    let (cfg, spec_path, out_dir) = resolve_config_and_spec(
+        config_opt, spec_opt, out_opt, ns_opt, mode_opt, svc_opt,
+    )?
+    let (spec, spec_text) = load_spec_from_path(spec_path, cfg)?
+    let artifacts: Vec<GeneratedArtifact> = build_artifacts(spec, cfg)
+    let spec_sha: str = sha256_text(spec_text)
+    let expected_manifest: str = format_manifest(cfg.spec, spec_sha, artifacts)
+
+    let issues: Vec<str> = []
+    let manifest_path: str = join_path(out_dir, MANIFEST_FILE)
+    let manifest_opt: Option<str> = read_optional_file(manifest_path)?
+    match manifest_opt {
+        .None => issues.push("missing ${MANIFEST_FILE} in ${out_dir}"),
+        .Some(actual_m) => {
+            match try parse_manifest(actual_m) {
+                .Err(e) => issues.push(e.describe()),
+                .Ok(entries) => {
+                    let expected_set: Set<str> = Set.new<str>()
+                    for a in artifacts {
+                        let _ = expected_set.insert(a.rel_path.clone())
+                    }
+                    for e in entries {
+                        if !expected_set.contains(e.rel_path) {
+                            issues.push("stale file in manifest: ${e.rel_path}")
+                        }
+                    }
+                },
+            }
+            if actual_m != expected_manifest {
+                issues.push("manifest drift: ${MANIFEST_FILE} does not match current spec/config")
+            }
+        },
+    }
+
+    for a in artifacts {
+        let full: str = join_path(out_dir, a.rel_path)
+        match read_optional_file(full)? {
+            .None => issues.push("missing generated file: ${a.rel_path}"),
+            .Some(actual) => {
+                if actual != a.content {
+                    issues.push("drift in ${a.rel_path} (expected sha256 ${a.sha256}, found ${sha256_text(actual)})")
+                }
+            },
+        }
+    }
+
+    let ok: bool = issues.is_empty()
+    let code: u8 = if ok { 0u8 } else { 1u8 }
+    if json_out {
+        let res: CheckJsonResult = CheckJsonResult { ok, out_dir, issues }
+        return Outcome { code, stdout: "${std.json.encode(res)}\n" }
+    }
+    if ok {
+        Outcome { code: 0u8, stdout: "ok: ${artifacts.len()} generated file(s) in ${out_dir} match ${spec_path}\n" }
+    } else {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        for line in issues {
+            out.push_str("drift: ${line}\n")
+        }
+        out.push_str("Run `boapi generate --prune` to update generated files.\n")
+        Outcome { code: 1u8, stderr: out.to_str() ?? "" }
+    }
+}
+
+priv fn cmd_lint(args: Vec<str>) -> Outcome needs { std.sys.Fs } fails { CliError } {
+    let config_opt: Option<str> = .None
+    let spec_opt: Option<str> = .None
+    let strict: bool = false
+    let json_out: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--config" || a == "-c" {
+            config_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--spec" {
+            spec_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--strict" {
+            strict = true
+            i += 1u64
+        } else if a == "--json" {
+            json_out = true
+            i += 1u64
+        } else if !a.starts_with("-") && spec_opt is .None {
+            spec_opt = .Some(a.clone())
+            i += 1u64
+        } else {
+            fail cli_usage("boapi lint: unknown option '${a}'")
+        }
+    }
+
+    let (cfg, spec_path, _) = resolve_config_and_spec(
+        config_opt, spec_opt, .None, .None, .None, .None,
+    )?
+    let (spec, _) = load_spec_from_path(spec_path, cfg)?
+    let report: LintReport = lint_spec(spec)
+    let failed: bool = report.errors > 0u64 || (strict && report.warnings > 0u64)
+    let code: u8 = if failed { 1u8 } else { 0u8 }
+
+    if json_out {
+        Outcome { code, stdout: "${std.json.encode(report)}\n" }
+    } else {
+        Outcome { code, stdout: format_lint_report(report) }
+    }
+}
+
+priv fn cmd_diff(args: Vec<str>) -> Outcome needs { std.sys.Fs } fails { CliError } {
+    let json_out: bool = false
+    let positional: Vec<str> = []
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--json" {
+            json_out = true
+            i += 1u64
+        } else if a.starts_with("-") {
+            fail cli_usage("boapi diff: unknown option '${a}'")
+        } else {
+            positional.push(a.clone())
+            i += 1u64
+        }
+    }
+    if positional.len() != 2u64 {
+        fail cli_usage("boapi diff: expected <old-spec> <new-spec>")
+    }
+    let cfg: BoapiConfig = BoapiConfig {}
+    let (old_spec, _) = load_spec_from_path(positional[0u64], cfg)?
+    let (new_spec, _) = load_spec_from_path(positional[1u64], cfg)?
+    let report: DiffReport = diff_specs(old_spec, new_spec)
+    let code: u8 = if report.breaking_count > 0u64 { 1u8 } else { 0u8 }
+    if json_out {
+        Outcome { code, stdout: "${std.json.encode(report)}\n" }
+    } else {
+        Outcome { code, stdout: format_diff_report(report) }
+    }
+}
+
+priv fn cmd_inspect(args: Vec<str>) -> Outcome needs { std.sys.Fs } fails { CliError } {
+    let config_opt: Option<str> = .None
+    let spec_opt: Option<str> = .None
+    let ns_opt: Option<str> = .None
+    let svc_opt: Option<str> = .None
+    let json_out: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--config" || a == "-c" {
+            config_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--spec" {
+            spec_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--namespace" {
+            ns_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--service-name" {
+            svc_opt = .Some(next_flag_val(args, mut i, a)?)
+        } else if a == "--json" {
+            json_out = true
+            i += 1u64
+        } else if !a.starts_with("-") && spec_opt is .None {
+            spec_opt = .Some(a.clone())
+            i += 1u64
+        } else {
+            fail cli_usage("boapi inspect: unknown option '${a}'")
+        }
+    }
+
+    let (cfg, spec_path, _) = resolve_config_and_spec(
+        config_opt, spec_opt, .None, ns_opt, .None, svc_opt,
+    )?
+    let (spec, _) = load_spec_from_path(spec_path, cfg)?
+    let report: InspectReport = build_inspect_report(spec, cfg)
+    if json_out {
+        Outcome { code: 0u8, stdout: "${std.json.encode(report)}\n" }
+    } else {
+        Outcome { code: 0u8, stdout: format_inspect_report(report) }
+    }
+}
+
+/// Runs `boapi` with command-line arguments `args` (where `args[0]` is the subcommand).
+pub fn run_cli(args: Vec<str>) -> Outcome needs { std.sys.Fs } {
+    if args.is_empty() {
+        return Outcome { code: 0u8, stdout: HELP_TEXT }
+    }
+    let cmd: str = args[0u64]
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return Outcome { code: 0u8, stdout: HELP_TEXT }
+    }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        return Outcome { code: 0u8, stdout: "boapi ${BOAPI_VERSION}\n" }
+    }
+    try {
+        match cmd {
+            "init" => cmd_init(args)?,
+            "generate" => cmd_generate(args)?,
+            "check" => cmd_check(args)?,
+            "lint" => cmd_lint(args)?,
+            "diff" => cmd_diff(args)?,
+            "inspect" => cmd_inspect(args)?,
+            _ => fail cli_usage("boapi: unknown command '${cmd}'\nRun `boapi --help` for usage."),
+        }
+    } catch {
+        CliError.Usage { message } => Outcome { code: 2u8, stderr: "${message}\n" },
+        CliError.Runtime { message } => Outcome { code: 2u8, stderr: "${message}\n" },
+    }
+}

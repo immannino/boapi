@@ -1,0 +1,11 @@
+spec = "openapi.yaml"
+out = "src/api"
+namespace = "petstore"
+mode = "all"
+service_name = "Petstore"
+group_by_tag = true
+emit_validation = true
+emit_problem_details = true
+emit_loopback_helpers = true
+sdk_retry_defaults = true
+sdk_default_timeout_ms = 15000

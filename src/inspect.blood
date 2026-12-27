@@ -1,0 +1,171 @@
+/// Compact developer & LLM-friendly specification inspector (`boapi inspect`).
+namespace boapi;
+
+/// Compact summary of one generated schema symbol.
+@derive(Eq, Show, std.Json)
+pub struct InspectSchema {
+    pub blood_name: str,
+    pub orig_name: str,
+    pub kind: str,
+    pub members: u64,
+}
+
+/// Compact summary of one generated endpoint & its Blood symbols.
+@derive(Eq, Show, std.Json)
+pub struct InspectEndpoint {
+    pub method: str,
+    pub path: str,
+    pub operation_id: str,
+    pub blood_method: str,
+    pub tag: str,
+    pub request_type: Option<str> = .None,
+    pub response_type: str,
+    pub success_status: u16,
+}
+
+/// Compact summary of one security scheme.
+@derive(Eq, Show, std.Json)
+pub struct InspectAuth {
+    pub name: str,
+    pub kind: str,
+    pub blood_helper: str,
+}
+
+/// Structured output for `boapi inspect --json`.
+@derive(Eq, Show, std.Json)
+pub struct InspectReport {
+    pub openapi: str,
+    pub title: str,
+    pub api_version: str,
+    pub namespace_name: str,
+    pub service_name: str,
+    pub client_name: str,
+    pub servers: Vec<str>,
+    pub auth_schemes: Vec<InspectAuth>,
+    pub tags: Vec<str>,
+    pub endpoints: Vec<InspectEndpoint>,
+    pub schemas: Vec<InspectSchema>,
+}
+
+/// Builds a compact [[InspectReport]] mapping OpenAPI definitions to generated Blood symbols.
+pub fn build_inspect_report(spec: ApiSpec, cfg: BoapiConfig) -> InspectReport {
+    let svc_name: str = cfg.effective_service_name(spec.title)
+    let client_name: str = "${svc_name}Client"
+
+    let servers: Vec<str> = []
+    for s in spec.servers {
+        servers.push(s.url.clone())
+    }
+
+    let auths: Vec<InspectAuth> = []
+    let used_auth: Set<str> = Set.new<str>()
+    for sc in spec.security_schemes {
+        let helper: str = make_unique_ident(sanitize_method_name(sc.name), mut used_auth)
+        let kind_s: str = match sc.kind {
+            .HttpBearer => "http:bearer",
+            .HttpBasic => "http:basic",
+            .ApiKeyHeader { header_name } => "apiKey:header(${header_name})",
+            .ApiKeyQuery { query_name } => "apiKey:query(${query_name})",
+            .ApiKeyCookie { cookie_name } => "apiKey:cookie(${cookie_name})",
+            .OAuth2 => "oauth2",
+            .OpenIdConnect => "openIdConnect",
+            .Other { kind_name } => kind_name.clone(),
+        }
+        auths.push(InspectAuth {
+            name: sc.name.clone(),
+            kind: kind_s,
+            blood_helper: "Auth.${helper}",
+        })
+    }
+
+    let tags: Vec<str> = []
+    for tg in spec.tags {
+        tags.push(tg.name.clone())
+    }
+
+    let endpoints: Vec<InspectEndpoint> = []
+    for op in spec.operations {
+        let tag: str = if op.tags.is_empty() { "default" } else { op.tags[0u64].clone() }
+        let req_ty: Option<str> = match op.request_body {
+            .Some(rb) => .Some(rb.ty.to_blood()),
+            .None => .None,
+        }
+        let resp_ty: str = if op.method is .Head || op.success_status == 204u16 {
+            "()"
+        } else {
+            match op.success_ty {
+                .Some(t) => t.to_blood(),
+                .None => "()",
+            }
+        }
+        endpoints.push(InspectEndpoint {
+            method: op.method.as_str(),
+            path: op.path.clone(),
+            operation_id: op.operation_id.clone(),
+            blood_method: op.blood_name.clone(),
+            tag,
+            request_type: req_ty,
+            response_type: resp_ty,
+            success_status: op.success_status,
+        })
+    }
+
+    let schemas: Vec<InspectSchema> = []
+    for s in spec.schemas {
+        let (kind_s, members): (str, u64) = match s.kind {
+            .Struct { fields } => ("struct", fields.len()),
+            .StringEnum { variants } => ("enum", variants.len()),
+            .Union { variants, .. } => ("union", variants.len()),
+            .Alias { .. } => ("alias", 1u64),
+        }
+        schemas.push(InspectSchema {
+            blood_name: s.name.clone(),
+            orig_name: s.orig_name.clone(),
+            kind: kind_s,
+            members,
+        })
+    }
+
+    InspectReport {
+        openapi: spec.openapi_raw.clone(),
+        title: spec.title.clone(),
+        api_version: spec.api_version.clone(),
+        namespace_name: cfg.namespace_name.clone(),
+        service_name: svc_name,
+        client_name,
+        servers,
+        auth_schemes: auths,
+        tags,
+        endpoints,
+        schemas,
+    }
+}
+
+/// Formats `report` as compact, scannable plain text for developers and LLM agents.
+pub fn format_inspect_report(r: InspectReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("API: ${r.title} (${r.api_version}) [OpenAPI ${r.openapi}]\n")
+    out.push_str("Blood: namespace ${r.namespace_name} | service ${r.service_name} | client ${r.client_name}\n")
+    if !r.servers.is_empty() {
+        out.push_str("Servers: ${std.text.join(r.servers, ", ")}\n")
+    }
+    if !r.auth_schemes.is_empty() {
+        out.push_str("Auth (${r.auth_schemes.len()}):\n")
+        for a in r.auth_schemes {
+            out.push_str("  - ${a.name} (${a.kind}) -> ${a.blood_helper}\n")
+        }
+    }
+    out.push_str("Endpoints (${r.endpoints.len()}):\n")
+    for ep in r.endpoints {
+        let req_part: str = match ep.request_type {
+            .Some(rt) => " body:${rt}",
+            .None => "",
+        }
+        out.push_str("  - ${ep.method} ${ep.path} -> ${ep.blood_method}() [${ep.tag}]${req_part} => ${ep.success_status} ${ep.response_type}\n")
+    }
+    out.push_str("Schemas (${r.schemas.len()}):\n")
+    for s in r.schemas {
+        out.push_str("  - ${s.kind} ${s.blood_name} (from ${s.orig_name}, ${s.members} members)\n")
+    }
+    out.to_str() ?? ""
+}

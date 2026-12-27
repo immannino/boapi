@@ -1,0 +1,249 @@
+/// Generates `models.gen.blood`: `@derive(std.Json, Eq, Show)` structs, string enums,
+/// `oneOf`/`anyOf` tagged unions, type aliases, and optional inline `.validate()` methods.
+namespace boapi;
+
+priv const BOAPI_VERSION: str = "0.1.0"
+
+/// Renders a `f64` as a valid Blood `f64` literal (always containing a decimal point).
+priv fn format_f64_lit(v: f64) -> str {
+    let raw: str = std.json.encode(v)
+    if raw.contains(".") || raw.contains("e") || raw.contains("E") {
+        raw
+    } else {
+        "${raw}.0"
+    }
+}
+
+/// Emits validation checks for a single scalar/vec expression `expr` against `rules`.
+priv fn emit_field_checks(
+    mut out: std.bytes.Bytes,
+    indent: str,
+    wire_name: str,
+    expr: str,
+    base_ty: TypeRef,
+    rules: ValidationRules,
+) {
+    let escaped_field: str = escape_blood_str(wire_name)
+    match base_ty {
+        .Str => {
+            if rules.min_length is .Some(n) && n > 0u64 {
+                out.push_str("${indent}if ${expr}.len() < ${n}u64 {\n")
+                out.push_str("${indent}    issues.push(ValidationIssue { field: \"${escaped_field}\", rule: \"minLength\", message: \"must be at least ${n} bytes\" })\n")
+                out.push_str("${indent}}\n")
+            }
+            if rules.max_length is .Some(n) {
+                out.push_str("${indent}if ${expr}.len() > ${n}u64 {\n")
+                out.push_str("${indent}    issues.push(ValidationIssue { field: \"${escaped_field}\", rule: \"maxLength\", message: \"must be at most ${n} bytes\" })\n")
+                out.push_str("${indent}}\n")
+            }
+        },
+        .I32 | .I64 | .F32 | .F64 => {
+            let num_expr: str = match base_ty {
+                .F64 => expr.clone(),
+                _ => "${expr}.to_f64()",
+            }
+            if rules.minimum is .Some(n) {
+                let lit: str = format_f64_lit(n)
+                out.push_str("${indent}if ${num_expr} < ${lit} {\n")
+                out.push_str("${indent}    issues.push(ValidationIssue { field: \"${escaped_field}\", rule: \"minimum\", message: \"must be >= ${lit}\" })\n")
+                out.push_str("${indent}}\n")
+            }
+            if rules.exclusive_minimum is .Some(n) {
+                let lit: str = format_f64_lit(n)
+                out.push_str("${indent}if ${num_expr} <= ${lit} {\n")
+                out.push_str("${indent}    issues.push(ValidationIssue { field: \"${escaped_field}\", rule: \"exclusiveMinimum\", message: \"must be > ${lit}\" })\n")
+                out.push_str("${indent}}\n")
+            }
+            if rules.maximum is .Some(n) {
+                let lit: str = format_f64_lit(n)
+                out.push_str("${indent}if ${num_expr} > ${lit} {\n")
+                out.push_str("${indent}    issues.push(ValidationIssue { field: \"${escaped_field}\", rule: \"maximum\", message: \"must be <= ${lit}\" })\n")
+                out.push_str("${indent}}\n")
+            }
+            if rules.exclusive_maximum is .Some(n) {
+                let lit: str = format_f64_lit(n)
+                out.push_str("${indent}if ${num_expr} >= ${lit} {\n")
+                out.push_str("${indent}    issues.push(ValidationIssue { field: \"${escaped_field}\", rule: \"exclusiveMaximum\", message: \"must be < ${lit}\" })\n")
+                out.push_str("${indent}}\n")
+            }
+        },
+        .Array { .. } => {
+            if rules.min_items is .Some(n) && n > 0u64 {
+                out.push_str("${indent}if ${expr}.len() < ${n}u64 {\n")
+                out.push_str("${indent}    issues.push(ValidationIssue { field: \"${escaped_field}\", rule: \"minItems\", message: \"must contain at least ${n} items\" })\n")
+                out.push_str("${indent}}\n")
+            }
+            if rules.max_items is .Some(n) {
+                out.push_str("${indent}if ${expr}.len() > ${n}u64 {\n")
+                out.push_str("${indent}    issues.push(ValidationIssue { field: \"${escaped_field}\", rule: \"maxItems\", message: \"must contain at most ${n} items\" })\n")
+                out.push_str("${indent}}\n")
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Returns `true` when `field` has at least one rule applicable to its Blood type.
+priv fn field_has_emittable_rules(f: FieldDef) -> bool {
+    if !f.rules.has_any() { return false }
+    let base: TypeRef = f.ty.unwrap_nullable()
+    match base {
+        .Str => f.rules.min_length.is_some() || f.rules.max_length.is_some(),
+        .I32 | .I64 | .F32 | .F64 => f.rules.minimum.is_some()
+            || f.rules.maximum.is_some()
+            || f.rules.exclusive_minimum.is_some()
+            || f.rules.exclusive_maximum.is_some(),
+        .Array { .. } => f.rules.min_items.is_some() || f.rules.max_items.is_some(),
+        _ => false,
+    }
+}
+
+/// Generates the full contents of `models.gen.blood` for `spec` and `cfg`.
+pub fn generate_models(spec: ApiSpec, cfg: BoapiConfig) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("// Code generated by boapi ${BOAPI_VERSION}. DO NOT EDIT.\n")
+    out.push_str("// Source: ${cfg.spec} (OpenAPI ${spec.openapi_raw})\n")
+    out.push_str("namespace ${cfg.namespace_name}\n\n")
+
+    if cfg.emit_validation {
+        out.push_str("/// Validation failure reported by generated `.validate()` methods.\n")
+        out.push_str("@derive(Eq, Show, std.Json)\n")
+        out.push_str("pub struct ValidationIssue {\n")
+        out.push_str("    pub field: str,\n")
+        out.push_str("    pub rule: str,\n")
+        out.push_str("    pub message: str,\n")
+        out.push_str("}\n\n")
+    }
+
+    for schema in spec.schemas {
+        if !schema.description.is_empty() {
+            push_doc_comment(mut out, "", schema.description)
+        } else {
+            out.push_str("/// OpenAPI schema `${schema.orig_name}`.\n")
+        }
+        if schema.deprecated {
+            out.push_str("/// Deprecated in the OpenAPI specification.\n")
+        }
+
+        match schema.kind {
+            .Struct { fields } => {
+                out.push_str("@derive(std.Json, Eq, Show)\n")
+                if fields.is_empty() {
+                    out.push_str("pub struct ${schema.name} {}\n\n")
+                } else {
+                    out.push_str("pub struct ${schema.name} {\n")
+                    for f in fields {
+                        if !f.description.is_empty() {
+                            push_doc_comment(mut out, "    ", f.description)
+                        }
+                        let is_opt: bool = f.is_optional()
+                        let btype: str = f.blood_type()
+                        out.push_str("    ")
+                        if f.needs_rename && is_opt {
+                            let esc: str = escape_blood_str(f.wire_name)
+                            out.push_str("@std.Json(rename: \"${esc}\", omit_empty: true) ")
+                        } else if f.needs_rename {
+                            let esc: str = escape_blood_str(f.wire_name)
+                            out.push_str("@std.Json(rename: \"${esc}\") ")
+                        } else if is_opt {
+                            out.push_str("@std.Json(omit_empty: true) ")
+                        }
+                        if is_opt {
+                            out.push_str("pub ${f.blood_name}: ${btype} = .None,\n")
+                        } else {
+                            out.push_str("pub ${f.blood_name}: ${btype},\n")
+                        }
+                    }
+                    out.push_str("}\n\n")
+                }
+
+                if cfg.emit_validation {
+                    let any_rules: bool = for f in fields {
+                        if field_has_emittable_rules(f) { break true }
+                    } else { false }
+                    out.push_str("/// Validates OpenAPI schema constraints on [[${schema.name}]].\n")
+                    if !any_rules {
+                        out.push_str("pub fn ${schema.name}.validate(_v: ${schema.name}) -> Result<(), Vec<ValidationIssue>> {\n")
+                        out.push_str("    .Ok(())\n")
+                        out.push_str("}\n\n")
+                    } else {
+                        out.push_str("pub fn ${schema.name}.validate(v: ${schema.name}) -> Result<(), Vec<ValidationIssue>> {\n")
+                        out.push_str("    let issues: Vec<ValidationIssue> = []\n")
+                        for f in fields {
+                            if !field_has_emittable_rules(f) { continue }
+                            let base_ty: TypeRef = f.ty.unwrap_nullable()
+                            if f.is_optional() {
+                                out.push_str("    if v.${f.blood_name} is .Some(val) {\n")
+                                emit_field_checks(mut out, "        ", f.wire_name, "val", base_ty, f.rules)
+                                out.push_str("    }\n")
+                            } else {
+                                emit_field_checks(mut out, "    ", f.wire_name, "v.${f.blood_name}", base_ty, f.rules)
+                            }
+                        }
+                        out.push_str("    if issues.is_empty() { .Ok(()) } else { .Err(issues) }\n")
+                        out.push_str("}\n\n")
+                    }
+                }
+            },
+            .StringEnum { variants } => {
+                out.push_str("@derive(Copy, Eq, Show, std.Json)\n")
+                out.push_str("pub enum ${schema.name} {\n")
+                for v in variants {
+                    if !v.description.is_empty() {
+                        push_doc_comment(mut out, "    ", v.description)
+                    }
+                    out.push_str("    ")
+                    if v.needs_rename {
+                        let esc: str = escape_blood_str(v.wire_value)
+                        out.push_str("@std.Json(rename: \"${esc}\") ")
+                    }
+                    out.push_str("${v.blood_name},\n")
+                }
+                out.push_str("}\n\n")
+
+                out.push_str("/// Returns the OpenAPI wire string value of [[${schema.name}]].\n")
+                out.push_str("pub fn ${schema.name}.as_str(v: ${schema.name}) -> str {\n")
+                out.push_str("    match v {\n")
+                for v in variants {
+                    let esc: str = escape_blood_str(v.wire_value)
+                    out.push_str("        .${v.blood_name} => \"${esc}\",\n")
+                }
+                out.push_str("    }\n")
+                out.push_str("}\n\n")
+
+                out.push_str("/// Parses an OpenAPI wire string into [[${schema.name}]].\n")
+                out.push_str("pub fn ${schema.name}.from_str(s: str) -> Option<${schema.name}> {\n")
+                out.push_str("    match s {\n")
+                for v in variants {
+                    let esc: str = escape_blood_str(v.wire_value)
+                    out.push_str("        \"${esc}\" => .Some(.${v.blood_name}),\n")
+                }
+                out.push_str("        _ => .None,\n")
+                out.push_str("    }\n")
+                out.push_str("}\n\n")
+            },
+            .Union { discriminator, variants } => {
+                if discriminator is .Some(d) {
+                    out.push_str("/// OpenAPI discriminator property: `${d}`.\n")
+                }
+                out.push_str("@derive(std.Json, Eq, Show)\n")
+                out.push_str("pub enum ${schema.name} {\n")
+                for v in variants {
+                    let esc: str = escape_blood_str(v.tag_value)
+                    let tstr: str = v.target_ty.to_blood()
+                    out.push_str("    ")
+                    if v.blood_name != v.tag_value {
+                        out.push_str("@std.Json(rename: \"${esc}\") ")
+                    }
+                    out.push_str("${v.blood_name}(${tstr}),\n")
+                }
+                out.push_str("}\n\n")
+            },
+            .Alias { target } => {
+                out.push_str("pub type ${schema.name} = ${target.to_blood()}\n\n")
+            },
+        }
+    }
+
+    out.to_str() ?? ""
+}

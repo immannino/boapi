@@ -1,0 +1,20 @@
+# AGENTS.md
+
+`boapi` is a pure-Blood (`0.0.25`) spec-first OpenAPI 3.0 & 3.1 to Blood code generator (`namespace boapi`) with a checked-in end-to-end workspace member in `examples/petstore`.
+
+## Workflow
+
+- Toolchain is pinned to `0.0.25` in `workspace.blood`.
+- Inner loop: `blood test`
+- Full finish gate:
+  ```sh
+  blood check
+  blood lint
+  blood test
+  blood build boapi.main -o target/boapi
+  ./target/boapi check --config examples/petstore/boapi.toml
+  (cd examples/petstore && blood check && blood lint && blood test)
+  ```
+- Whenever you modify code generation (`src/gen_models.blood`, `src/gen_server.blood`, `src/gen_sdk.blood`, `src/manifest.blood`), regenerate `examples/petstore` via `./target/boapi generate --config examples/petstore/boapi.toml` and verify the full workspace still compiles, lints cleanly, and passes tests.
+- Prefer `--json` flags (`boapi inspect --json`, `boapi lint --json`, `boapi diff --json`, `boapi check --json`) when automating workflows.
+- Follow Blood 0.0.25 rules: pure Blood, zero FFI, explicit `pub`/`priv`, `//` & `///` comments only (no `/* */`), `$$` for literal `$` inside strings, and minimal capabilities.

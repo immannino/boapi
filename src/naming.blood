@@ -1,0 +1,244 @@
+/// Identifier naming, case conversion, Blood keyword escaping, and string escaping helpers.
+namespace boapi;
+
+/// Returns `true` when `ident` is a Blood keyword or reserved identifier that cannot be used
+/// unescaped as a struct field or local variable name.
+pub fn is_blood_keyword(ident: str) -> bool {
+    match ident {
+        "as" | "assert" | "break" | "catch" | "const" | "continue" | "defer" | "else"
+            | "ensures" | "enum" | "errdefer" | "extern" | "fail" | "fails" | "false"
+            | "fn" | "for" | "from" | "if" | "impl" | "in" | "is" | "layer" | "let"
+            | "linear" | "loop" | "match" | "move" | "mut" | "namespace" | "needs"
+            | "priv" | "provide" | "pub" | "ref" | "requires" | "return" | "self"
+            | "Self" | "service" | "shareable" | "struct" | "test" | "trait" | "true"
+            | "try" | "type" | "unsafe" | "use" | "view" | "where" | "while" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `ident` is reserved on `@derive(http.Api)` service operations or client
+/// methods (`handle`, `contract`, `of`, `copy`, `clone`, `to_owned`, `new`, `with_config`).
+pub fn is_reserved_method_name(ident: str) -> bool {
+    is_blood_keyword(ident)
+        || match ident {
+            "handle" | "contract" | "of" | "copy" | "clone" | "to_owned" | "new"
+                | "with_config" | "config" => true,
+            _ => false,
+        }
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_upper(b) || is_ascii_lower(b) || is_ascii_digit(b)
+}
+
+priv fn to_lower_byte(b: u8) -> u8 {
+    if is_ascii_upper(b) { b + 32u8 } else { b }
+}
+
+priv fn to_upper_byte(b: u8) -> u8 {
+    if is_ascii_lower(b) { b - 32u8 } else { b }
+}
+
+/// Splits an arbitrary identifier (`userId`, `HTTPServer`, `pet-store/v1`, `created_at`) into
+/// lowercase alphanumeric word tokens.
+pub fn split_words(raw: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bs: [u8] = raw
+    let n: u64 = bs.len
+    for i in 0..n {
+        let b: u8 = bs[i]
+        if !is_ascii_alnum(b) {
+            if !cur.is_empty() {
+                words.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+            continue
+        }
+        let split_here: bool = if cur.is_empty() {
+            false
+        } else {
+            let prev: u8 = bs[i - 1u64]
+            if is_ascii_upper(b) {
+                // Split on `aB`, `1B`, or `HTTPServer` (`P` before `S` followed by `e`).
+                is_ascii_lower(prev)
+                    || is_ascii_digit(prev)
+                    || (is_ascii_upper(prev) && i + 1u64 < n && is_ascii_lower(bs[i + 1u64]))
+            } else {
+                false
+            }
+        }
+        if split_here {
+            words.push(cur.to_str() ?? "")
+            cur.clear()
+        }
+        cur.push_byte(to_lower_byte(b))
+    }
+    if !cur.is_empty() {
+        words.push(cur.to_str() ?? "")
+    }
+    words
+}
+
+/// Converts `raw` into `snake_case`.
+pub fn to_snake_case(raw: str) -> str {
+    let words: Vec<str> = split_words(raw)
+    if words.is_empty() { return "value" }
+    std.text.join(words, "_")
+}
+
+/// Converts `raw` into `PascalCase`.
+pub fn to_pascal_case(raw: str) -> str {
+    let words: Vec<str> = split_words(raw)
+    if words.is_empty() { return "Value" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for w in words {
+        let wb: [u8] = w
+        if wb.len == 0u64 { continue }
+        out.push_byte(to_upper_byte(wb[0u64]))
+        if wb.len > 1u64 {
+            out.push_bytes(wb[1u64..wb.len])
+        }
+    }
+    out.to_str() ?? "Value"
+}
+
+/// Sanitizes an OpenAPI schema or type name into a valid Blood PascalCase type identifier.
+pub fn sanitize_type_name(raw: str) -> str {
+    let name: str = to_pascal_case(raw)
+    if name.is_empty() { return "Model" }
+    let b0: u8 = name.byte(0u64)
+    let fixed: str = if is_ascii_digit(b0) { "T${name}" } else { name }
+    if is_blood_keyword(fixed) { "${fixed}Type" } else { fixed }
+}
+
+/// Sanitizes an OpenAPI property or parameter name into a valid Blood snake_case identifier.
+/// Returns `(blood_ident, needs_rename)` where `needs_rename` is true when `blood_ident != raw`.
+pub fn sanitize_field_name(raw: str) -> (str, bool) {
+    let base: str = to_snake_case(raw)
+    let fixed: str = if base.is_empty() {
+        "field"
+    } else if is_ascii_digit(base.byte(0u64)) {
+        "f_${base}"
+    } else {
+        base
+    }
+    let final_name: str = if is_blood_keyword(fixed) { "${fixed}_" } else { fixed }
+    let needs_rename: bool = final_name != raw
+    (final_name, needs_rename)
+}
+
+/// Sanitizes an OpenAPI operationId or endpoint name into a valid Blood method identifier.
+pub fn sanitize_method_name(raw: str) -> str {
+    let base: str = to_snake_case(raw)
+    let fixed: str = if base.is_empty() {
+        "op"
+    } else if is_ascii_digit(base.byte(0u64)) {
+        "op_${base}"
+    } else {
+        base
+    }
+    if is_reserved_method_name(fixed) { "${fixed}_op" } else { fixed }
+}
+
+/// Sanitizes an OpenAPI string enum value into a valid Blood PascalCase variant identifier.
+/// Returns `(variant_name, needs_rename)`.
+pub fn sanitize_variant_name(raw: str) -> (str, bool) {
+    if raw.is_empty() { return ("Empty", true) }
+    let base: str = to_pascal_case(raw)
+    let fixed: str = if base.is_empty() {
+        "Empty"
+    } else if is_ascii_digit(base.byte(0u64)) {
+        "V${base}"
+    } else {
+        base
+    }
+    let final_name: str = if is_blood_keyword(fixed) { "${fixed}Val" } else { fixed }
+    let needs_rename: bool = final_name != raw
+    (final_name, needs_rename)
+}
+
+/// Escapes `s` for inclusion inside a double-quoted Blood string literal (escaping `\`, `"`,
+/// `$`, `\n`, `\r`, `\t`, and ASCII control bytes).
+pub fn escape_blood_str(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bs: [u8] = s
+    for b in bs {
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '$' {
+            out.push_str("$$$$")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 32u8 || b == 127u8 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Splits a multi-line description into clean lines suitable for `///` Blood doc comments.
+pub fn doc_lines(desc: str) -> Vec<str> {
+    let trimmed: str = desc.trim()
+    if trimmed.is_empty() { return [] }
+    let lines: Vec<str> = trimmed.lines()
+    let out: Vec<str> = []
+    for line in lines {
+        out.push(line.trim())
+    }
+    out
+}
+
+/// Pushes `/// ...` doc comments for `desc` with `indent` into `out`.
+pub fn push_doc_comment(mut out: std.bytes.Bytes, indent: str, desc: str) {
+    let lines: Vec<str> = doc_lines(desc)
+    for line in lines {
+        out.push_str(indent)
+        if line.is_empty() {
+            out.push_str("///\n")
+        } else {
+            out.push_str("/// ")
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+    }
+}
+
+/// Ensures `candidate` is unique in `used`, appending `_2`, `_3`, ... when needed, and inserts
+/// the chosen identifier into `used`.
+pub fn make_unique_ident(candidate: str, mut used: Set<str>) -> str {
+    if !used.contains(candidate) {
+        let _ = used.insert(candidate.clone())
+        return candidate.clone()
+    }
+    let n: u64 = 2u64
+    while true {
+        let next: str = "${candidate}_${n}"
+        if !used.contains(next) {
+            let _ = used.insert(next.clone())
+            return next
+        }
+        n += 1u64
+    }
+    candidate.clone()
+}

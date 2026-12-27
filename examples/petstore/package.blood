@@ -1,0 +1,11 @@
+/// End-to-end example exercising boapi-generated models, `@derive(http.Api)` server, and typed SDK.
+Package {
+    name: "petstore"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

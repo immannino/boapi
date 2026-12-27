@@ -1,0 +1,366 @@
+/// Comprehensive tests for OpenAPI 3.0 & 3.1 parsing (YAML & JSON), `$ref` resolution,
+/// cycle detection, `allOf`/`oneOf`, nullable normalization, and Blood keyword escaping.
+namespace boapi;
+
+priv const PETSTORE_31_YAML: str = """
+openapi: 3.1.0
+info:
+  title: Petstore Pro
+  version: 2.0.0
+  description: End-to-end OpenAPI 3.1 spec exercising all boapi features.
+servers:
+  - url: https://api.petstore.example/v2
+tags:
+  - name: pets
+    description: Manage pets
+  - name: store
+    description: Store inventory
+paths:
+  /pets:
+    get:
+      operationId: listPets
+      summary: List pets
+      tags: [pets]
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+        - name: status
+          in: query
+          required: false
+          schema:
+            $$ref: '#/components/schemas/PetStatus'
+        - name: tag
+          in: query
+          required: false
+          schema:
+            type: array
+            items:
+              type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $$ref: '#/components/schemas/Pet'
+        '500':
+          description: Server error
+    post:
+      operationId: createPet
+      summary: Create a pet
+      tags: [pets]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, type]
+              properties:
+                name:
+                  type: string
+                  minLength: 2
+                  maxLength: 64
+                type:
+                  type: string
+                age:
+                  type: integer
+                  format: int32
+                  minimum: 0
+                  maximum: 50
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $$ref: '#/components/schemas/Pet'
+        '422':
+          description: Validation error
+  /pets/{petId}:
+    parameters:
+      - name: petId
+        in: path
+        required: true
+        schema:
+          type: integer
+          format: int64
+    get:
+      operationId: getPet
+      summary: Get pet by ID
+      tags: [pets]
+      parameters:
+        - name: X-Request-Id
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Found
+          content:
+            application/json:
+              schema:
+                $$ref: '#/components/schemas/Pet'
+        '404':
+          description: Not found
+    delete:
+      operationId: deletePet
+      summary: Delete a pet
+      tags: [pets]
+      responses:
+        '204':
+          description: Deleted
+        '404':
+          description: Not found
+  /store/inventory:
+    get:
+      operationId: getInventory
+      summary: Get inventory counts
+      tags: [store]
+      responses:
+        '200':
+          description: Map of status to count
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: integer
+                  format: int64
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    queryKey:
+      type: apiKey
+      in: query
+      name: api_key
+    basicAuth:
+      type: http
+      scheme: basic
+  schemas:
+    PetStatus:
+      type: string
+      description: Pet availability status.
+      enum:
+        - available
+        - pending
+        - sold
+    BaseEntity:
+      type: object
+      description: Shared entity fields.
+      required: [id]
+      properties:
+        id:
+          type: integer
+          format: int64
+        createdAt:
+          type: string
+          format: date-time
+    Pet:
+      description: A pet composed via allOf.
+      allOf:
+        - $$ref: '#/components/schemas/BaseEntity'
+        - type: object
+          required: [name, status]
+          properties:
+            name:
+              type: string
+              minLength: 1
+              maxLength: 100
+            status:
+              $$ref: '#/components/schemas/PetStatus'
+            type:
+              type: [string, 'null']
+            match:
+              type: string
+            tags:
+              type: array
+              minItems: 0
+              maxItems: 10
+              items:
+                type: string
+    CardPayment:
+      type: object
+      required: [last4]
+      properties:
+        last4:
+          type: string
+    BankPayment:
+      type: object
+      required: [iban]
+      properties:
+        iban:
+          type: string
+    PaymentMethod:
+      description: Discriminated payment union.
+      oneOf:
+        - $$ref: '#/components/schemas/CardPayment'
+        - $$ref: '#/components/schemas/BankPayment'
+      discriminator:
+        propertyName: kind
+        mapping:
+          card: '#/components/schemas/CardPayment'
+          bank: '#/components/schemas/BankPayment'
+"""
+
+priv const OPENAPI_30_JSON: str = """
+{
+  "openapi": "3.0.3",
+  "info": { "title": "Legacy Shop", "version": "1.0.0" },
+  "paths": {
+    "/users/{id}": {
+      "get": {
+        "operationId": "getUser",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": { "$$ref": "#/components/schemas/User" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "User": {
+        "type": "object",
+        "required": ["id", "score"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "nickname": { "type": "string", "nullable": true },
+          "score": { "type": "number", "format": "double", "minimum": 0, "exclusiveMinimum": true },
+          "avatar": { "type": "string", "format": "byte" }
+        }
+      }
+    }
+  }
+}
+"""
+
+test "loads OpenAPI 3.1 YAML with allOf, oneOf discriminator, nullable array type, inline body, and security schemes" {
+    let cfg: BoapiConfig = BoapiConfig {}
+    let spec: ApiSpec = load_spec(PETSTORE_31_YAML, "petstore.yaml", cfg)?
+    assert spec.version == .V31
+    assert spec.title == "Petstore Pro"
+    assert spec.servers.len() == 1u64
+    assert spec.security_schemes.len() == 4u64
+    assert spec.operations.len() == 5u64
+    assert spec.unresolved_refs.is_empty()
+
+    // Check `allOf` merged `BaseEntity` + inline properties into `Pet`
+    let .Some(pet) = spec.find_schema("Pet") else { assert false; return }
+    match pet.kind {
+        .Struct { fields } => {
+            assert fields.len() == 7u64
+            // `id` came from BaseEntity and is required
+            assert fields[0u64].wire_name == "id" && fields[0u64].required
+            // `createdAt` mapped to `created_at` with rename
+            assert fields[1u64].wire_name == "createdAt" && fields[1u64].blood_name == "created_at" && fields[1u64].needs_rename
+            // `type` is a Blood keyword -> escaped to `type_` and OpenAPI 3.1 nullable
+            assert fields[4u64].wire_name == "type" && fields[4u64].blood_name == "type_" && fields[4u64].needs_rename
+            assert fields[4u64].nullable && fields[4u64].is_optional()
+            // `match` is a Blood keyword -> escaped to `match_`
+            assert fields[5u64].wire_name == "match" && fields[5u64].blood_name == "match_" && fields[5u64].needs_rename
+        },
+        _ => assert false,
+    }
+
+    // Check `oneOf` with discriminator mapping
+    let .Some(pm) = spec.find_schema("PaymentMethod") else { assert false; return }
+    match pm.kind {
+        .Union { discriminator, variants } => {
+            assert discriminator == .Some("kind")
+            assert variants.len() == 2u64
+            assert variants[0u64].tag_value == "card" && variants[0u64].blood_name == "Card"
+            assert variants[1u64].tag_value == "bank" && variants[1u64].blood_name == "Bank"
+        },
+        _ => assert false,
+    }
+
+    // Check inline request body schema hoisted deterministically as `CreatePetRequest`
+    assert spec.find_schema("CreatePetRequest").is_some()
+}
+
+test "loads OpenAPI 3.0 JSON with nullable: true, exclusiveMinimum bool, and byte format" {
+    let cfg: BoapiConfig = BoapiConfig {}
+    let spec: ApiSpec = load_spec(OPENAPI_30_JSON, "legacy.json", cfg)?
+    assert spec.version == .V30
+    assert spec.title == "Legacy Shop"
+    assert spec.operations.len() == 1u64
+
+    let .Some(user) = spec.find_schema("User") else { assert false; return }
+    match user.kind {
+        .Struct { fields } => {
+            assert fields.len() == 4u64
+            assert fields[1u64].wire_name == "nickname" && fields[1u64].nullable && fields[1u64].is_optional()
+            assert fields[2u64].wire_name == "score" && fields[2u64].rules.exclusive_minimum == .Some(0.0)
+            assert fields[2u64].rules.minimum.is_none()
+            assert fields[3u64].ty == .Bytes
+        },
+        _ => assert false,
+    }
+}
+
+test "cyclic $ref in allOf terminates cleanly without infinite recursion" {
+    let cyclic: str = """
+    openapi: 3.1.0
+    info:
+      title: Cycle Test
+      version: 1.0.0
+    paths: {}
+    components:
+      schemas:
+        Node:
+          allOf:
+            - $$ref: '#/components/schemas/Node'
+            - type: object
+              properties:
+                label:
+                  type: string
+    """
+    let spec: ApiSpec = load_spec(cyclic, "cycle.yaml", BoapiConfig {})?
+    assert spec.find_schema("Node").is_some()
+    assert spec.unresolved_refs.is_empty()
+}
+
+test "rejects Swagger 2.0 with UnsupportedVersion" {
+    let sw2: str = """
+    {"swagger": "2.0", "info": {"title": "Old", "version": "1.0"}, "paths": {}}
+    """
+    let res = try load_spec(sw2, "old.json", BoapiConfig {})
+    assert res is .Err(SpecError.UnsupportedVersion { .. })
+}
+
+test "naming helpers escape Blood keywords, reserved methods, and dollar signs" {
+    let (f1, r1) = sanitize_field_name("type")
+    assert f1 == "type_" && r1
+    let (f2, r2) = sanitize_field_name("match")
+    assert f2 == "match_" && r2
+    let (f3, r3) = sanitize_field_name("userId")
+    assert f3 == "user_id" && r3
+    let (f4, r4) = sanitize_field_name("2faCode")
+    assert f4 == "f_2fa_code" && r4
+    assert sanitize_method_name("handle") == "handle_op"
+    assert sanitize_method_name("contract") == "contract_op"
+    assert escape_blood_str("a$$b\"c\\d") == "a$$$$b\\\"c\\\\d"
+}

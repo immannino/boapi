@@ -1,0 +1,27 @@
+{
+  "name": "boapi",
+  "version": "0.1.0",
+  "description": "Spec-first OpenAPI 3.0 & 3.1 to Blood code generator coupling models, @derive(http.Api) server contracts, and ergonomic typed SDK clients.",
+  "repository": "https://github.com/immannino/boapi",
+  "license": "MIT",
+  "toolchain": "0.0.25",
+  "kind": "tool",
+  "namespace": "boapi",
+  "entry": "boapi.main",
+  "keywords": [
+    "openapi",
+    "codegen",
+    "http",
+    "sdk",
+    "server",
+    "models",
+    "swagger",
+    "api"
+  ],
+  "capabilities": [
+    "Env",
+    "Fs",
+    "Stdio"
+  ],
+  "ffi": false
+}

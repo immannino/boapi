@@ -1,0 +1,227 @@
+/// End-to-end verification tests compiling and executing boapi-generated models, `@derive(http.Api)`
+/// server contract (via `http.Call.Loopback`), and typed SDK client (via `http.Client.Stub`).
+namespace petstore
+
+priv layer PetstoreInMemory: Petstore {
+    let pets: std.sync.Shared<std.sync.Mutex<Vec<Pet>>> = std.sync.Shared.new_mutex<Vec<Pet>>([
+        Pet {
+            id: 1i64,
+            created_at: .Some("2026-01-01T00:00:00Z"),
+            name: "Luna",
+            status: .Available,
+            type_: .Some("cat"),
+            match_: .Some("indoor"),
+            tags: .Some(["fluffy"]),
+        },
+    ])
+
+    fn list_pets(limit: Option<i32>, status: Option<PetStatus>, tag: Vec<str>) -> Vec<Pet> fails { PetstoreError } {
+        std.sync.Shared.with_mutex(pets, { ps =>
+            let out: Vec<Pet> = []
+            for p in ps {
+                if status is .Some(want) && p.status != want { continue }
+                if !tag.is_empty() {
+                    let has_tag: bool = match p.tags {
+                        .Some(ptags) => ptags.contains(tag[0u64]),
+                        .None => false,
+                    }
+                    if !has_tag { continue }
+                }
+                out.push(p.clone())
+                if limit is .Some(lim) && lim >= 0i32 && out.len() >= lim.to_u64() { break }
+            }
+            out
+        })
+    }
+
+    fn create_pet(body: CreatePetRequest) -> Pet fails { PetstoreError } {
+        if body.validate() is .Err(issues) {
+            fail PetstoreError.UnprocessableEntity { detail: issues[0u64].message.clone() }
+        }
+        std.sync.Shared.with_mutex(pets, { mut ps =>
+            let next_id: i64 = (ps.len() + 1u64).to_i64()
+            let made: Pet = Pet {
+                id: next_id,
+                name: body.name.clone(),
+                status: .Available,
+                type_: .Some(body.type_.clone()),
+            }
+            ps.push(made.clone())
+            made
+        })
+    }
+
+    fn get_pet(pet_id: i64, _x_request_id: Option<str>) -> Pet fails { PetstoreError } {
+        let found: Option<Pet> = std.sync.Shared.with_mutex(pets, { ps =>
+            for p in ps {
+                if p.id == pet_id { break .Some(p.clone()) }
+            } else { .None }
+        })
+        match found {
+            .Some(p) => p,
+            .None => fail PetstoreError.NotFound { detail: "pet ${pet_id} not found" },
+        }
+    }
+
+    fn delete_pet(pet_id: i64) -> () fails { PetstoreError } {
+        let removed: bool = std.sync.Shared.with_mutex(pets, { mut ps =>
+            let idx: Option<u64> = for i in 0..ps.len() {
+                if ps[i].id == pet_id { break .Some(i) }
+            } else { .None }
+            if idx is .Some(pos) {
+                let kept: Vec<Pet> = []
+                for i in 0..ps.len() {
+                    if i != pos { kept.push(ps[i].clone()) }
+                }
+                ps = kept
+                true
+            } else {
+                false
+            }
+        })
+        if !removed {
+            fail PetstoreError.NotFound { detail: "pet ${pet_id} not found" }
+        }
+    }
+
+    fn get_inventory() -> Map<str, i64> fails { PetstoreError } {
+        std.sync.Shared.with_mutex(pets, { ps =>
+            let counts: Map<str, i64> = Map.new<str, i64>()
+            for p in ps {
+                let key: str = p.status.as_str()
+                let prev: i64 = counts.lookup(key) ?? 0i64
+                counts.insert(key, prev + 1i64)
+            }
+            counts
+        })
+    }
+}
+
+test "generated models round-trip JSON, keyword renames, enums, unions, and validate()" {
+    let p: Pet = Pet {
+        id: 7i64,
+        name: "Mochi",
+        status: .Pending,
+        type_: .Some("dog"),
+        match_: .Some("park"),
+        tags: .Some(["good"]),
+    }
+    let wire: str = std.json.encode(p)
+    assert wire.contains("\"type\":\"dog\"")
+    assert wire.contains("\"match\":\"park\"")
+    assert wire.contains("\"status\":\"pending\"")
+    let decoded: Pet = std.json.decode<Pet>(wire)?
+    assert decoded == p
+    assert p.validate().is_ok()
+
+    // Validation catches out-of-range length & numeric bounds
+    let bad_req: CreatePetRequest = CreatePetRequest {
+        name: "X",
+        type_: "cat",
+        age: .Some(99i32),
+    }
+    match bad_req.validate() {
+        .Err(issues) => {
+            assert issues.len() == 2u64
+            assert issues[0u64].field == "name" && issues[0u64].rule == "minLength"
+            assert issues[1u64].field == "age" && issues[1u64].rule == "maximum"
+        },
+        .Ok(_) => assert false,
+    }
+
+    // Union round-trip
+    let pm: PaymentMethod = PaymentMethod.Card(CardPayment { last4: "4242" })
+    let pm_wire: str = std.json.encode(pm)
+    assert std.json.decode<PaymentMethod>(pm_wire)? == pm
+}
+
+test "generated @derive(http.Api) server works end-to-end over http.Call.Loopback" {
+    provide { PetstoreInMemory, Petstore.Http.App, http.Call.Loopback } {
+        let api: Petstore.Http.Client = loopback_client()
+
+        let empty_tags: Vec<str> = []
+        let initial: Vec<Pet> = api.list_pets(.None, .Some(.Available), empty_tags)?
+        assert initial.len() == 1u64
+        assert initial[0u64].name == "Luna"
+
+        let created: Pet = api.create_pet(CreatePetRequest {
+            name: "Biscuit",
+            type_: "corgi",
+            age: .Some(3i32),
+        })?
+        assert created.id == 2i64
+        assert created.name == "Biscuit"
+
+        let fetched: Pet = api.get_pet(2i64, .Some("req-123"))?
+        assert fetched.name == "Biscuit"
+
+        let inv: Map<str, i64> = api.get_inventory()?
+        assert inv.lookup("available") == .Some(2i64)
+
+        // Validation error returns 422
+        let invalid_res = try api.create_pet(CreatePetRequest { name: "A", type_: "cat" })
+        assert invalid_res is .Err(http.ClientError.Response { status: 422u16, .. })
+
+        // Delete returns 204 and subsequent GET returns 404
+        api.delete_pet(2i64)?
+        let missing = try api.get_pet(2i64, .None)
+        assert missing is .Err(http.ClientError.Response { status: 404u16, .. })
+    }
+}
+
+test "generated typed SDK works over http.Client.Stub with tag sub-clients, auth, and ProblemDetails" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Target { target: "/v2/pets?limit=5&status=available&tag=cute" },
+            200u16,
+            "[{\"id\":1,\"name\":\"Luna\",\"status\":\"available\",\"type\":\"cat\"}]",
+        )
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/v2/pets/404" },
+            404u16,
+            "{\"type\":\"https://api.petstore.example/errors/not-found\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"pet 404 missing\"}",
+        )
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/v2/store/inventory" },
+            200u16,
+            "{\"available\":7,\"sold\":2}",
+        )
+
+        let cfg: ClientConfig = ClientConfig.new("https://api.petstore.example/v2")
+            .with_auth(Auth.bearer_auth("tok_live_123"))
+            .with_header("X-Client", "boapi-test")
+        let client: PetstoreClient = PetstoreClient.with_config(cfg)
+
+        // Tag-grouped resource sub-client call
+        let pets: Vec<Pet> = client.pets().list_pets(.Some(5i32), .Some(.Available), ["cute"])?
+        assert pets.len() == 1u64
+        assert pets[0u64].name == "Luna"
+        assert pets[0u64].type_ == .Some("cat")
+
+        // Verify Authorization header & custom header sent on wire
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0u64].headers.get("Authorization") == .Some("Bearer tok_live_123")
+        assert reqs[0u64].headers.get("X-Client") == .Some("boapi-test")
+
+        // Tag-grouped store sub-client call
+        let inv: Map<str, i64> = client.store().get_inventory()?
+        assert inv.lookup("available") == .Some(7i64)
+        assert inv.lookup("sold") == .Some(2i64)
+
+        // Structured SdkError.Api with decoded RFC 9457 ProblemDetails
+        let err_res = try client.pets().get_pet(404i64, .None)
+        match err_res {
+            .Err(SdkError.Api { status, problem, .. }) => {
+                assert status == 404u16
+                let .Some(p) = problem else { assert false; return }
+                assert p.title == "Not Found"
+                assert p.detail == "pet 404 missing"
+            },
+            _ => assert false,
+        }
+    }
+}

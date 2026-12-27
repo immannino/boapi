@@ -1,0 +1,152 @@
+/// Deterministic SHA-256 `boapi.manifest` serialization, validation, drift detection, and pruning.
+namespace boapi;
+
+/// Filename of the generated manifest inside the output directory.
+pub const MANIFEST_FILE: str = "boapi.manifest"
+
+/// Versioned first-line header of `boapi.manifest`.
+pub const MANIFEST_HEADER: str = "# boapi manifest v1"
+
+/// One generated output file in memory before writing or checking against disk.
+@derive(Eq, Show)
+pub struct GeneratedArtifact {
+    pub rel_path: str,
+    pub content: str,
+    pub sha256: str,
+}
+
+/// One parsed row of `boapi.manifest`.
+@derive(Eq, Show)
+pub struct ManifestEntry {
+    pub sha256: str,
+    pub rel_path: str,
+}
+
+/// Manifest parsing or validation error.
+@derive(Eq, Show)
+pub enum ManifestError {
+    Malformed { message: str },
+    UnsafePath { path: str },
+}
+
+/// Formats `err` as a human-readable string.
+pub fn ManifestError.describe(err: ManifestError) -> str {
+    match err {
+        .Malformed { message } => "boapi.manifest is malformed: ${message}",
+        .UnsafePath { path } => "unsafe relative output path '${path}'",
+    }
+}
+
+/// Computes lowercase hex SHA-256 of UTF-8 text `content`.
+pub fn sha256_text(content: str) -> str {
+    let bytes: [u8] = content
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// Verifies `s` is a valid 64-character lowercase hex SHA-256 digest.
+pub fn is_sha256_hex(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    std.enc.is_lower_hex(s)
+}
+
+/// Returns `true` iff `path` is a safe relative path (no leading `/`, no `..`, no control bytes,
+/// no backslashes, and not colliding with `boapi.manifest`).
+pub fn is_safe_output_path(path: str) -> bool {
+    if path.is_empty() || path.byte(0u64) == '/' || std.path.has_win_prefix(path) {
+        return false
+    }
+    let lower: str = std.text.ascii_lower_str(path)
+    if lower == MANIFEST_FILE || lower.starts_with("${MANIFEST_FILE}/") {
+        return false
+    }
+    let start: u64 = 0u64
+    let n: u64 = path.len()
+    let i: u64 = 0u64
+    while i <= n {
+        if i < n {
+            let b: u8 = path.byte(i)
+            if b < ' ' || b == 127u8 || b == '\\' { return false }
+        }
+        if i == n || path.byte(i) == '/' {
+            if i == start { return false }
+            let seg: str = path[start..i].clone()
+            if seg == "." || seg == ".." { return false }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Builds all deterministic [[GeneratedArtifact]]s for `spec` and `cfg`, sorted by `rel_path`.
+pub fn build_artifacts(spec: ApiSpec, cfg: BoapiConfig) -> Vec<GeneratedArtifact> {
+    let out: Vec<GeneratedArtifact> = []
+    if cfg.mode.emits_models() {
+        let content: str = generate_models(spec, cfg)
+        out.push(GeneratedArtifact {
+            rel_path: "models.gen.blood",
+            sha256: sha256_text(content),
+            content,
+        })
+    }
+    if cfg.mode.emits_server() {
+        let content: str = generate_server(spec, cfg)
+        out.push(GeneratedArtifact {
+            rel_path: "server.gen.blood",
+            sha256: sha256_text(content),
+            content,
+        })
+    }
+    if cfg.mode.emits_sdk() {
+        let content: str = generate_sdk(spec, cfg)
+        out.push(GeneratedArtifact {
+            rel_path: "sdk.gen.blood",
+            sha256: sha256_text(content),
+            content,
+        })
+    }
+    out.sort_by({ a, b => std.Ord.cmp(a.rel_path, b.rel_path) })
+    out
+}
+
+/// Formats `boapi.manifest` deterministically from `spec_sha256` and sorted `artifacts`.
+pub fn format_manifest(spec_path: str, spec_sha256: str, artifacts: Vec<GeneratedArtifact>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("${MANIFEST_HEADER}\n")
+    out.push_str("# spec\t${spec_sha256}\t${spec_path}\n")
+    for a in artifacts {
+        out.push_str("${a.sha256}\t${a.rel_path}\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Parses `boapi.manifest` into its validated [[ManifestEntry]] rows.
+pub fn parse_manifest(text: str) -> Vec<ManifestEntry> fails { ManifestError } {
+    let lines: Vec<str> = text.lines()
+    if lines.is_empty() || lines[0u64] != MANIFEST_HEADER {
+        fail ManifestError.Malformed { message: "missing '${MANIFEST_HEADER}' header" }
+    }
+    let entries: Vec<ManifestEntry> = []
+    let seen: Set<str> = Set.new<str>()
+    for i in 1u64..lines.len() {
+        let line: str = lines[i]
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts: Vec<str> = line.split("\t")
+        if parts.len() != 2u64 {
+            fail ManifestError.Malformed { message: "line ${i + 1u64}: expected '<sha256>\\t<path>'" }
+        }
+        let sha: str = parts[0u64].clone()
+        let rel: str = parts[1u64].clone()
+        if !is_sha256_hex(sha) {
+            fail ManifestError.Malformed { message: "line ${i + 1u64}: invalid SHA-256 digest '${sha}'" }
+        }
+        if !is_safe_output_path(rel) {
+            fail ManifestError.UnsafePath { path: rel }
+        }
+        if !seen.insert(rel.clone()) {
+            fail ManifestError.Malformed { message: "duplicate manifest entry '${rel}'" }
+        }
+        entries.push(ManifestEntry { sha256: sha, rel_path: rel })
+    }
+    entries
+}

@@ -1,0 +1,22 @@
+/// `boapi` CLI entrypoint.
+namespace boapi;
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = std.os.args()
+        let out: Outcome = run_cli(args)
+        let write_err: bool = false
+        if !out.stdout.is_empty() {
+            let bs: [u8] = out.stdout
+            try {
+                std.sys.Stdio.write_out(bs)?
+            } catch {
+                std.sys.IoError { .. } => { write_err = true },
+            }
+        }
+        if !out.stderr.is_empty() {
+            std.sys.Stdio.eprintln(out.stderr.trim())
+        }
+        if write_err && out.code == 0u8 { 2u8 } else { out.code }
+    }
+}

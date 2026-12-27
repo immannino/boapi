@@ -1,0 +1,429 @@
+/// Breaking-change detector comparing an old and new [[ApiSpec]] (`boapi diff`).
+namespace boapi;
+
+/// Whether a detected API change breaks existing clients/servers.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ChangeLevel {
+    @std.Json(rename: "breaking") Breaking,
+    @std.Json(rename: "non_breaking") NonBreaking,
+}
+
+/// Canonical string label for `lvl`.
+pub fn ChangeLevel.as_str(lvl: ChangeLevel) -> str {
+    match lvl {
+        .Breaking => "breaking",
+        .NonBreaking => "non-breaking",
+    }
+}
+
+/// One detected change between an old and new OpenAPI specification.
+@derive(Eq, Show, std.Json)
+pub struct DiffChange {
+    pub level: ChangeLevel,
+    pub code: str,
+    pub target: str,
+    pub message: str,
+}
+
+/// Full diff report returned by [[diff_specs]].
+@derive(Eq, Show, std.Json)
+pub struct DiffReport {
+    pub breaking_count: u64,
+    pub non_breaking_count: u64,
+    pub changes: Vec<DiffChange>,
+}
+
+priv fn op_key(op: OperationDef) -> str {
+    "${op.method.as_str()} ${op.path}"
+}
+
+priv fn find_param(params: Vec<ParamDef>, loc: ParamLocation, wire_name: str) -> Option<ParamDef> {
+    for p in params {
+        if p.location == loc && p.wire_name == wire_name {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_field(fields: Vec<FieldDef>, wire_name: str) -> Option<FieldDef> {
+    for f in fields {
+        if f.wire_name == wire_name {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_enum_val(variants: Vec<EnumVariant>, wire_value: str) -> bool {
+    for v in variants {
+        if v.wire_value == wire_value { return true }
+    }
+    false
+}
+
+priv fn find_union_tag(variants: Vec<UnionVariant>, tag_value: str) -> Option<UnionVariant> {
+    for v in variants {
+        if v.tag_value == tag_value { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn diff_operations(old_spec: ApiSpec, new_spec: ApiSpec, mut changes: Vec<DiffChange>) {
+    let new_map: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..new_spec.operations.len() {
+        new_map.insert(op_key(new_spec.operations[i]), i)
+    }
+    let old_set: Set<str> = Set.new<str>()
+
+    for old_op in old_spec.operations {
+        let key: str = op_key(old_op)
+        let _ = old_set.insert(key.clone())
+        let .Some(new_idx) = new_map.lookup(key) else {
+            changes.push(DiffChange {
+                level: .Breaking,
+                code: "operation-removed",
+                target: key,
+                message: "operation '${old_op.operation_id}' was removed",
+            })
+            continue
+        }
+        let new_op: OperationDef = new_spec.operations[new_idx].clone()
+
+        // Success status code changed
+        if old_op.success_status != new_op.success_status {
+            changes.push(DiffChange {
+                level: .Breaking,
+                code: "success-status-changed",
+                target: key.clone(),
+                message: "success status changed from ${old_op.success_status} to ${new_op.success_status}",
+            })
+        }
+
+        // Success response type changed
+        let old_ret: str = match old_op.success_ty {
+            .Some(t) => t.to_blood(),
+            .None => "()",
+        }
+        let new_ret: str = match new_op.success_ty {
+            .Some(t) => t.to_blood(),
+            .None => "()",
+        }
+        if old_ret != new_ret {
+            changes.push(DiffChange {
+                level: .Breaking,
+                code: "response-type-changed",
+                target: key.clone(),
+                message: "success response type changed from `${old_ret}` to `${new_ret}`",
+            })
+        }
+
+        // Parameters: check existing params for type change or newly required
+        for old_p in old_op.params {
+            match find_param(new_op.params, old_p.location, old_p.wire_name) {
+                .None => {
+                    changes.push(DiffChange {
+                        level: .Breaking,
+                        code: "param-removed",
+                        target: "${key} param:${old_p.wire_name}",
+                        message: "${old_p.location.as_str()} parameter '${old_p.wire_name}' was removed",
+                    })
+                },
+                .Some(new_p) => {
+                    if !old_p.required && new_p.required {
+                        changes.push(DiffChange {
+                            level: .Breaking,
+                            code: "param-became-required",
+                            target: "${key} param:${old_p.wire_name}",
+                            message: "${old_p.location.as_str()} parameter '${old_p.wire_name}' became required",
+                        })
+                    }
+                    let ot: str = old_p.ty.to_blood()
+                    let nt: str = new_p.ty.to_blood()
+                    if ot != nt {
+                        changes.push(DiffChange {
+                            level: .Breaking,
+                            code: "param-type-changed",
+                            target: "${key} param:${old_p.wire_name}",
+                            message: "parameter '${old_p.wire_name}' type changed from `${ot}` to `${nt}`",
+                        })
+                    }
+                },
+            }
+        }
+        // Newly added parameters: breaking if required, non-breaking if optional
+        for new_p in new_op.params {
+            if find_param(old_op.params, new_p.location, new_p.wire_name) is .None {
+                if new_p.required {
+                    changes.push(DiffChange {
+                        level: .Breaking,
+                        code: "required-param-added",
+                        target: "${key} param:${new_p.wire_name}",
+                        message: "new required ${new_p.location.as_str()} parameter '${new_p.wire_name}' was added",
+                    })
+                } else {
+                    changes.push(DiffChange {
+                        level: .NonBreaking,
+                        code: "optional-param-added",
+                        target: "${key} param:${new_p.wire_name}",
+                        message: "optional ${new_p.location.as_str()} parameter '${new_p.wire_name}' was added",
+                    })
+                }
+            }
+        }
+
+        // Request body changes
+        match (old_op.request_body, new_op.request_body) {
+            (.None, .Some(nrb)) => {
+                changes.push(DiffChange {
+                    level: if nrb.required { .Breaking } else { .NonBreaking },
+                    code: if nrb.required { "required-request-body-added" } else { "optional-request-body-added" },
+                    target: key.clone(),
+                    message: "request body of type `${nrb.ty.to_blood()}` was added",
+                })
+            },
+            (.Some(_), .None) => {
+                changes.push(DiffChange {
+                    level: .Breaking,
+                    code: "request-body-removed",
+                    target: key.clone(),
+                    message: "request body was removed",
+                })
+            },
+            (.Some(orb), .Some(nrb)) => {
+                if !orb.required && nrb.required {
+                    changes.push(DiffChange {
+                        level: .Breaking,
+                        code: "request-body-became-required",
+                        target: key.clone(),
+                        message: "request body became required",
+                    })
+                }
+                let ot: str = orb.ty.to_blood()
+                let nt: str = nrb.ty.to_blood()
+                if ot != nt {
+                    changes.push(DiffChange {
+                        level: .Breaking,
+                        code: "request-body-type-changed",
+                        target: key.clone(),
+                        message: "request body type changed from `${ot}` to `${nt}`",
+                    })
+                }
+            },
+            (.None, .None) => (),
+        }
+    }
+
+    // Newly added operations are non-breaking
+    for new_op in new_spec.operations {
+        let key: str = op_key(new_op)
+        if !old_set.contains(key) {
+            changes.push(DiffChange {
+                level: .NonBreaking,
+                code: "operation-added",
+                target: key,
+                message: "operation '${new_op.operation_id}' was added",
+            })
+        }
+    }
+}
+
+priv fn diff_schemas(old_spec: ApiSpec, new_spec: ApiSpec, mut changes: Vec<DiffChange>) {
+    let new_map: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..new_spec.schemas.len() {
+        new_map.insert(new_spec.schemas[i].name.clone(), i)
+    }
+    let old_set: Set<str> = Set.new<str>()
+
+    for old_s in old_spec.schemas {
+        let _ = old_set.insert(old_s.name.clone())
+        let .Some(new_idx) = new_map.lookup(old_s.name) else {
+            changes.push(DiffChange {
+                level: .Breaking,
+                code: "schema-removed",
+                target: "schema:${old_s.name}",
+                message: "schema '${old_s.name}' was removed",
+            })
+            continue
+        }
+        let new_s: SchemaDef = new_spec.schemas[new_idx].clone()
+
+        match (old_s.kind, new_s.kind) {
+            (.Struct { fields: of }, .Struct { fields: nf }) => {
+                for f in of {
+                    match find_field(nf, f.wire_name) {
+                        .None => {
+                            changes.push(DiffChange {
+                                level: .Breaking,
+                                code: "field-removed",
+                                target: "schema:${old_s.name}.${f.wire_name}",
+                                message: "field '${f.wire_name}' was removed from '${old_s.name}'",
+                            })
+                        },
+                        .Some(nf_item) => {
+                            if !f.required && nf_item.required {
+                                changes.push(DiffChange {
+                                    level: .Breaking,
+                                    code: "field-became-required",
+                                    target: "schema:${old_s.name}.${f.wire_name}",
+                                    message: "field '${f.wire_name}' on '${old_s.name}' became required",
+                                })
+                            }
+                            if !f.nullable && nf_item.nullable {
+                                changes.push(DiffChange {
+                                    level: .Breaking,
+                                    code: "field-became-nullable",
+                                    target: "schema:${old_s.name}.${f.wire_name}",
+                                    message: "field '${f.wire_name}' on '${old_s.name}' became nullable",
+                                })
+                            }
+                            let ot: str = f.ty.unwrap_nullable().to_blood()
+                            let nt: str = nf_item.ty.unwrap_nullable().to_blood()
+                            if ot != nt {
+                                changes.push(DiffChange {
+                                    level: .Breaking,
+                                    code: "field-type-changed",
+                                    target: "schema:${old_s.name}.${f.wire_name}",
+                                    message: "field '${f.wire_name}' on '${old_s.name}' changed type from `${ot}` to `${nt}`",
+                                })
+                            }
+                        },
+                    }
+                }
+                for nf_item in nf {
+                    if find_field(of, nf_item.wire_name) is .None {
+                        if nf_item.required {
+                            changes.push(DiffChange {
+                                level: .Breaking,
+                                code: "required-field-added",
+                                target: "schema:${old_s.name}.${nf_item.wire_name}",
+                                message: "new required field '${nf_item.wire_name}' was added to '${old_s.name}'",
+                            })
+                        } else {
+                            changes.push(DiffChange {
+                                level: .NonBreaking,
+                                code: "optional-field-added",
+                                target: "schema:${old_s.name}.${nf_item.wire_name}",
+                                message: "optional field '${nf_item.wire_name}' was added to '${old_s.name}'",
+                            })
+                        }
+                    }
+                }
+            },
+            (.StringEnum { variants: ov }, .StringEnum { variants: nv }) => {
+                for v in ov {
+                    if !find_enum_val(nv, v.wire_value) {
+                        changes.push(DiffChange {
+                            level: .Breaking,
+                            code: "enum-value-removed",
+                            target: "schema:${old_s.name}",
+                            message: "enum value '${v.wire_value}' was removed from '${old_s.name}'",
+                        })
+                    }
+                }
+                for v in nv {
+                    if !find_enum_val(ov, v.wire_value) {
+                        changes.push(DiffChange {
+                            level: .NonBreaking,
+                            code: "enum-value-added",
+                            target: "schema:${old_s.name}",
+                            message: "enum value '${v.wire_value}' was added to '${old_s.name}'",
+                        })
+                    }
+                }
+            },
+            (.Union { variants: ov, .. }, .Union { variants: nv, .. }) => {
+                for v in ov {
+                    match find_union_tag(nv, v.tag_value) {
+                        .None => {
+                            changes.push(DiffChange {
+                                level: .Breaking,
+                                code: "union-variant-removed",
+                                target: "schema:${old_s.name}",
+                                message: "union variant '${v.tag_value}' was removed from '${old_s.name}'",
+                            })
+                        },
+                        .Some(nv_item) => {
+                            let ot: str = v.target_ty.to_blood()
+                            let nt: str = nv_item.target_ty.to_blood()
+                            if ot != nt {
+                                changes.push(DiffChange {
+                                    level: .Breaking,
+                                    code: "union-variant-type-changed",
+                                    target: "schema:${old_s.name}.${v.tag_value}",
+                                    message: "union variant '${v.tag_value}' type changed from `${ot}` to `${nt}`",
+                                })
+                            }
+                        },
+                    }
+                }
+                for v in nv {
+                    if find_union_tag(ov, v.tag_value) is .None {
+                        changes.push(DiffChange {
+                            level: .NonBreaking,
+                            code: "union-variant-added",
+                            target: "schema:${old_s.name}",
+                            message: "union variant '${v.tag_value}' was added to '${old_s.name}'",
+                        })
+                    }
+                }
+            },
+            (.Alias { target: ot }, .Alias { target: nt }) => {
+                if ot.to_blood() != nt.to_blood() {
+                    changes.push(DiffChange {
+                        level: .Breaking,
+                        code: "alias-target-changed",
+                        target: "schema:${old_s.name}",
+                        message: "type alias '${old_s.name}' changed from `${ot.to_blood()}` to `${nt.to_blood()}`",
+                    })
+                }
+            },
+            _ => {
+                changes.push(DiffChange {
+                    level: .Breaking,
+                    code: "schema-kind-changed",
+                    target: "schema:${old_s.name}",
+                    message: "schema '${old_s.name}' changed structural kind",
+                })
+            },
+        }
+    }
+
+    for new_s in new_spec.schemas {
+        if !old_set.contains(new_s.name) {
+            changes.push(DiffChange {
+                level: .NonBreaking,
+                code: "schema-added",
+                target: "schema:${new_s.name}",
+                message: "schema '${new_s.name}' was added",
+            })
+        }
+    }
+}
+
+/// Compares `old_spec` against `new_spec` and classifies breaking vs non-breaking changes.
+pub fn diff_specs(old_spec: ApiSpec, new_spec: ApiSpec) -> DiffReport {
+    let changes: Vec<DiffChange> = []
+    diff_operations(old_spec, new_spec, mut changes)
+    diff_schemas(old_spec, new_spec, mut changes)
+
+    let breaking: u64 = 0u64
+    let non_breaking: u64 = 0u64
+    for c in changes {
+        match c.level {
+            .Breaking => { breaking += 1u64 },
+            .NonBreaking => { non_breaking += 1u64 },
+        }
+    }
+    DiffReport { breaking_count: breaking, non_breaking_count: non_breaking, changes }
+}
+
+/// Formats `report` as human-readable text.
+pub fn format_diff_report(report: DiffReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in report.changes {
+        out.push_str("[${c.level.as_str()}] ${c.code} (${c.target}): ${c.message}\n")
+    }
+    out.push_str("diff summary: ${report.breaking_count} breaking, ${report.non_breaking_count} non-breaking\n")
+    out.to_str() ?? ""
+}

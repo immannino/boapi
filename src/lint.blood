@@ -1,0 +1,267 @@
+/// OpenAPI quality and codegen-readiness linter (`boapi lint`).
+namespace boapi;
+
+/// Diagnostic severity level.
+@derive(Copy, Eq, Show, std.Json)
+pub enum LintSeverity {
+    @std.Json(rename: "error") Error,
+    @std.Json(rename: "warning") Warning,
+    @std.Json(rename: "info") Info,
+}
+
+/// Canonical lowercase string label for `s`.
+pub fn LintSeverity.as_str(s: LintSeverity) -> str {
+    match s {
+        .Error => "error",
+        .Warning => "warning",
+        .Info => "info",
+    }
+}
+
+/// One lint finding produced by [[lint_spec]].
+@derive(Eq, Show, std.Json)
+pub struct LintDiagnostic {
+    pub severity: LintSeverity,
+    pub rule: str,
+    pub location: str,
+    pub message: str,
+}
+
+/// Full lint report for an OpenAPI specification.
+@derive(Eq, Show, std.Json)
+pub struct LintReport {
+    pub errors: u64,
+    pub warnings: u64,
+    pub infos: u64,
+    pub diagnostics: Vec<LintDiagnostic>,
+}
+
+/// Extracts `{param}` template variable names from an OpenAPI path template.
+pub fn extract_path_template_vars(path: str) -> Vec<str> {
+    let vars: Vec<str> = []
+    let bs: [u8] = path
+    let n: u64 = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == '{' {
+            let start: u64 = i + 1u64
+            let j: u64 = start
+            while j < n && bs[j] != '}' {
+                j += 1u64
+            }
+            if j < n && j > start {
+                vars.push(path[start..j].clone())
+                i = j + 1u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    vars
+}
+
+/// Normalizes a path template by replacing `{var}` with `{}` to detect ambiguous duplicate routes.
+priv fn canonical_path_shape(path: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bs: [u8] = path
+    let n: u64 = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        if bs[i] == '{' {
+            out.push_str("{}")
+            while i < n && bs[i] != '}' {
+                i += 1u64
+            }
+            if i < n { i += 1u64 }
+        } else {
+            out.push_byte(bs[i])
+            i += 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Runs OpenAPI quality and Blood codegen-readiness checks on `spec`.
+pub fn lint_spec(spec: ApiSpec) -> LintReport {
+    let diags: Vec<LintDiagnostic> = []
+
+    // 1. Unresolved `$ref` pointers (Error)
+    for r in spec.unresolved_refs {
+        diags.push(LintDiagnostic {
+            severity: .Error,
+            rule: "unresolved-ref",
+            location: r.clone(),
+            message: "could not resolve local reference '${r}'",
+        })
+    }
+
+    // 2. Duplicate operationIds (Error)
+    for dup in spec.duplicate_operation_ids {
+        diags.push(LintDiagnostic {
+            severity: .Error,
+            rule: "duplicate-operation-id",
+            location: "operationId:${dup}",
+            message: "duplicate operationId '${dup}'",
+        })
+    }
+
+    // 3. Info completeness
+    if spec.title.trim().is_empty() {
+        diags.push(LintDiagnostic {
+            severity: .Warning,
+            rule: "missing-info-title",
+            location: "info.title",
+            message: "specification is missing `info.title`",
+        })
+    }
+    if spec.operations.is_empty() && spec.schemas.is_empty() {
+        diags.push(LintDiagnostic {
+            severity: .Warning,
+            rule: "empty-spec",
+            location: "root",
+            message: "specification defines neither operations nor component schemas",
+        })
+    }
+
+    // 4. Operation-level checks
+    let seen_route_shapes: Map<str, str> = Map.new<str, str>()
+    for op in spec.operations {
+        let loc: str = "${op.method.as_str()} ${op.path}"
+
+        // Duplicate/ambiguous route shape check (e.g., `/pets/{id}` vs `/pets/{petId}`)
+        let shape_key: str = "${op.method.as_str()} ${canonical_path_shape(op.path)}"
+        if seen_route_shapes.lookup(shape_key) is .Some(prev) {
+            diags.push(LintDiagnostic {
+                severity: .Error,
+                rule: "duplicate-path-template",
+                location: loc.clone(),
+                message: "route collides with '${prev}'",
+            })
+        } else {
+            seen_route_shapes.insert(shape_key, loc.clone())
+        }
+
+        // Missing explicit operationId (Warning)
+        if !op.has_explicit_id {
+            diags.push(LintDiagnostic {
+                severity: .Warning,
+                rule: "missing-operation-id",
+                location: loc.clone(),
+                message: "operation is missing `operationId` (synthesized '${op.operation_id}')",
+            })
+        }
+
+        // Path parameter template vs declared `in: path` parameters check (Error)
+        let tpl_vars: Vec<str> = extract_path_template_vars(op.path)
+        let tpl_set: Set<str> = Set.new<str>()
+        for v in tpl_vars {
+            let _ = tpl_set.insert(v.clone())
+        }
+        let decl_path: Set<str> = Set.new<str>()
+        for p in op.params {
+            if p.location is .Path {
+                let _ = decl_path.insert(p.wire_name.clone())
+                if !tpl_set.contains(p.wire_name) {
+                    diags.push(LintDiagnostic {
+                        severity: .Error,
+                        rule: "path-param-mismatch",
+                        location: "${loc} (param '${p.wire_name}')",
+                        message: "declared path parameter '${p.wire_name}' is not present in path template '${op.path}'",
+                    })
+                }
+            }
+        }
+        for v in tpl_vars {
+            if !decl_path.contains(v) {
+                diags.push(LintDiagnostic {
+                    severity: .Error,
+                    rule: "path-param-mismatch",
+                    location: "${loc} (template '{${v}}')",
+                    message: "path template variable '{${v}}' is missing a matching `in: path` parameter definition",
+                })
+            }
+        }
+
+        // Missing summary/description (Info)
+        if op.summary.trim().is_empty() && op.description.trim().is_empty() {
+            diags.push(LintDiagnostic {
+                severity: .Info,
+                rule: "missing-description",
+                location: loc.clone(),
+                message: "operation has neither `summary` nor `description`",
+            })
+        }
+
+        // Responses check: at least one 2xx and at least one 4xx/5xx/default
+        let has_2xx: bool = false
+        let has_err: bool = false
+        for r in op.responses {
+            if r.status == "default" || r.status.starts_with("4") || r.status.starts_with("5") {
+                has_err = true
+            }
+            if r.status_code is .Some(c) && c >= 200u16 && c < 300u16 {
+                has_2xx = true
+            }
+        }
+        if !has_2xx {
+            diags.push(LintDiagnostic {
+                severity: .Warning,
+                rule: "missing-success-response",
+                location: loc.clone(),
+                message: "operation does not document any 2xx success response",
+            })
+        }
+        if !has_err {
+            diags.push(LintDiagnostic {
+                severity: .Info,
+                rule: "missing-error-response",
+                location: loc.clone(),
+                message: "operation does not document any 4xx/5xx or `default` error response",
+            })
+        }
+    }
+
+    // 5. Untyped schemas (Warning)
+    for up in spec.untyped_schema_paths {
+        diags.push(LintDiagnostic {
+            severity: .Warning,
+            rule: "untyped-schema",
+            location: up.clone(),
+            message: "schema '${up}' omits `type`/`$$ref`/`properties` and falls back to `std.json.Value`",
+        })
+    }
+
+    // 6. Schema description & empty struct info
+    for s in spec.schemas {
+        if !s.from_inline && s.description.trim().is_empty() {
+            diags.push(LintDiagnostic {
+                severity: .Info,
+                rule: "missing-schema-description",
+                location: "components.schemas.${s.orig_name}",
+                message: "component schema '${s.orig_name}' is missing a `description`",
+            })
+        }
+    }
+
+    let errors: u64 = 0u64
+    let warnings: u64 = 0u64
+    let infos: u64 = 0u64
+    for d in diags {
+        match d.severity {
+            .Error => { errors += 1u64 },
+            .Warning => { warnings += 1u64 },
+            .Info => { infos += 1u64 },
+        }
+    }
+    LintReport { errors, warnings, infos, diagnostics: diags }
+}
+
+/// Renders `report` as concise human-readable text.
+pub fn format_lint_report(report: LintReport) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for d in report.diagnostics {
+        out.push_str("[${d.severity.as_str()}] ${d.rule} (${d.location}): ${d.message}\n")
+    }
+    out.push_str("lint summary: ${report.errors} error(s), ${report.warnings} warning(s), ${report.infos} info(s)\n")
+    out.to_str() ?? ""
+}

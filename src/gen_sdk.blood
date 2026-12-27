@@ -1,0 +1,484 @@
+/// Generates `sdk.gen.blood`: Speakeasy/Stainless-inspired ergonomic typed HTTP SDK over
+/// `needs { http.Client }`, with typed `Auth`, `ClientConfig`, structured `SdkError`,
+/// RFC 9457 `ProblemDetails` decoding, URL/query encoding, and tag-grouped resource sub-clients.
+namespace boapi;
+
+/// Emits a Blood expression that converts a scalar parameter expression `expr` of `ty` to `str`.
+priv fn sdk_param_to_str_expr(spec: ApiSpec, expr: str, ty: TypeRef) -> str {
+    let base: TypeRef = ty.unwrap_nullable()
+    match base {
+        .Str => expr.clone(),
+        .I32 | .I64 | .F32 | .F64 | .Bool => "\"$${${expr}}\"",
+        .Named { name } => if spec.is_string_enum(name) {
+            "${expr}.as_str()"
+        } else {
+            "std.json.encode(${expr})"
+        },
+        _ => "std.json.encode(${expr})",
+    }
+}
+
+/// Returns the Blood parameter type accepted by an SDK method.
+priv fn sdk_param_type(p: ParamDef) -> str {
+    let base: TypeRef = p.ty.unwrap_nullable()
+    match p.location {
+        .Path => base.to_blood(),
+        .Query => match base {
+            .Array { .. } => base.to_blood(),
+            _ => if p.required { base.to_blood() } else { "Option<${base.to_blood()}>" },
+        },
+        .Header | .Cookie => if p.required { base.to_blood() } else { "Option<${base.to_blood()}>" },
+    }
+}
+
+/// Returns the Blood return type for an SDK method.
+priv fn sdk_return_type(op: OperationDef) -> str {
+    if op.method is .Head || op.success_status == 204u16 {
+        return "()"
+    }
+    match op.success_ty {
+        .None => "()",
+        .Some(ty) => ty.to_blood(),
+    }
+}
+
+/// Emits the body of one typed SDK operation method.
+priv fn emit_sdk_op_method(
+    mut out: std.bytes.Bytes,
+    spec: ApiSpec,
+    owner_type: str,
+    op: OperationDef,
+) {
+    let doc_text: str = if !op.summary.is_empty() {
+        op.summary.clone()
+    } else {
+        op.description.clone()
+    }
+    if !doc_text.is_empty() {
+        push_doc_comment(mut out, "", doc_text)
+    }
+
+    let fn_params: Vec<str> = ["c: ${owner_type}"]
+    for p in op.params {
+        fn_params.push("${p.blood_name}: ${sdk_param_type(p)}")
+    }
+    let body_param: Option<(str, RequestBodyDef)> = match op.request_body {
+        .Some(rb) => {
+            let bname: str = choose_body_param_name(op.params)
+            fn_params.push("${bname}: ${rb.ty.to_blood()}")
+            .Some((bname, rb.clone()))
+        },
+        .None => .None,
+    }
+    let ret_ty: str = sdk_return_type(op)
+
+    out.push_str("pub fn ${owner_type}.${op.blood_name}(${std.text.join(fn_params, ", ")}) -> ${ret_ty} needs { http.Client } fails { SdkError } {\n")
+
+    // 1. Build path with percent-encoded path parameters.
+    let esc_path: str = escape_blood_str(op.path)
+    out.push_str("    let path: str = \"${esc_path}\"\n")
+    for p in op.params {
+        if p.location is .Path {
+            let esc_wire: str = escape_blood_str(p.wire_name)
+            let as_str: str = sdk_param_to_str_expr(spec, p.blood_name, p.ty)
+            out.push_str("    path = path.replace(\"{${esc_wire}}\", sdk_encode_segment(${as_str}))\n")
+        }
+    }
+    out.push_str("    let url: str = sdk_join_url(c.config.base_url, path)\n")
+    out.push_str("    let has_query: bool = false\n")
+
+    // 2. Append query parameters.
+    for p in op.params {
+        if !(p.location is .Query) { continue }
+        let esc_wire: str = escape_blood_str(p.wire_name)
+        let base: TypeRef = p.ty.unwrap_nullable()
+        match base {
+            .Array { item } => {
+                let item_str: str = sdk_param_to_str_expr(spec, "item", item)
+                out.push_str("    for item in ${p.blood_name} {\n")
+                out.push_str("        sdk_push_query(mut url, mut has_query, \"${esc_wire}\", ${item_str})\n")
+                out.push_str("    }\n")
+            },
+            _ => {
+                if p.required {
+                    let val_str: str = sdk_param_to_str_expr(spec, p.blood_name, p.ty)
+                    out.push_str("    sdk_push_query(mut url, mut has_query, \"${esc_wire}\", ${val_str})\n")
+                } else {
+                    let val_str: str = sdk_param_to_str_expr(spec, "val", p.ty)
+                    out.push_str("    if ${p.blood_name} is .Some(val) {\n")
+                    out.push_str("        sdk_push_query(mut url, mut has_query, \"${esc_wire}\", ${val_str})\n")
+                    out.push_str("    }\n")
+                }
+            },
+        }
+    }
+
+    // 3. Apply query-based API key auth before constructing ClientRequest.
+    out.push_str("    if c.config.auth is .ApiKeyQuery { name, value } {\n")
+    out.push_str("        sdk_push_query(mut url, mut has_query, name, value)\n")
+    out.push_str("    }\n")
+
+    // 4. Build ClientRequest, headers, cookies, auth, body.
+    out.push_str("    let req: http.ClientRequest = http.ClientRequest.new(${op.method.http_variant()}, url)\n")
+    out.push_str("    req = sdk_apply_config(move req, c.config)?\n")
+
+    for p in op.params {
+        if !(p.location is .Header) { continue }
+        let esc_wire: str = escape_blood_str(p.wire_name)
+        if p.required {
+            let val_str: str = sdk_param_to_str_expr(spec, p.blood_name, p.ty)
+            out.push_str("    req = sdk_with_header(move req, \"${esc_wire}\", ${val_str})?\n")
+        } else {
+            let val_str: str = sdk_param_to_str_expr(spec, "val", p.ty)
+            out.push_str("    if ${p.blood_name} is .Some(val) {\n")
+            out.push_str("        req = sdk_with_header(move req, \"${esc_wire}\", ${val_str})?\n")
+            out.push_str("    }\n")
+        }
+    }
+
+    let has_cookies: bool = for p in op.params {
+        if p.location is .Cookie { break true }
+    } else { false }
+    if has_cookies {
+        out.push_str("    let cookie_parts: Vec<str> = []\n")
+        for p in op.params {
+            if !(p.location is .Cookie) { continue }
+            let esc_wire: str = escape_blood_str(p.wire_name)
+            if p.required {
+                let val_str: str = sdk_param_to_str_expr(spec, p.blood_name, p.ty)
+                out.push_str("    cookie_parts.push(\"${esc_wire}=$${${val_str}}\")\n")
+            } else {
+                let val_str: str = sdk_param_to_str_expr(spec, "val", p.ty)
+                out.push_str("    if ${p.blood_name} is .Some(val) {\n")
+                out.push_str("        cookie_parts.push(\"${esc_wire}=$${${val_str}}\")\n")
+                out.push_str("    }\n")
+            }
+        }
+        out.push_str("    if !cookie_parts.is_empty() {\n")
+        out.push_str("        req = sdk_with_header(move req, \"Cookie\", std.text.join(cookie_parts, \"; \"))?\n")
+        out.push_str("    }\n")
+    }
+
+    if body_param is .Some((bname, rb)) {
+        if rb.content_type == "application/octet-stream" || rb.ty is .Bytes {
+            out.push_str("    req = req.with_bytes_body(${bname}.clone())\n")
+        } else if rb.content_type == "text/plain" && rb.ty is .Str {
+            out.push_str("    req = req.with_text_body(${bname})\n")
+        } else {
+            out.push_str("    req = req.with_json(${bname})\n")
+        }
+    }
+
+    // 5. Execute and decode response.
+    out.push_str("    let resp: http.ClientResponse = sdk_execute(req)?\n")
+    out.push_str("    if !resp.is_ok() {\n")
+    out.push_str("        fail sdk_error_from_response(resp)\n")
+    out.push_str("    }\n")
+
+    if ret_ty == "()" {
+        out.push_str("    ()\n")
+    } else if op.success_ty is .Some(.Bytes) {
+        out.push_str("    resp.body.clone()\n")
+    } else if op.success_ty is .Some(.Str) {
+        out.push_str("    let text: str = sdk_response_text(resp)\n")
+        out.push_str("    if text.starts_with(\"\\\"\") {\n")
+        out.push_str("        return sdk_decode_json<str>(text)?\n")
+        out.push_str("    }\n")
+        out.push_str("    text\n")
+    } else {
+        out.push_str("    let text: str = sdk_response_text(resp)\n")
+        out.push_str("    sdk_decode_json<${ret_ty}>(text)?\n")
+    }
+    out.push_str("}\n\n")
+}
+
+/// Generates the full contents of `sdk.gen.blood` for `spec` and `cfg`.
+pub fn generate_sdk(spec: ApiSpec, cfg: BoapiConfig) -> str {
+    let svc_name: str = cfg.effective_service_name(spec.title)
+    let client_name: str = "${svc_name}Client"
+    let default_retries: u64 = if cfg.sdk_retry_defaults { 3u64 } else { 0u64 }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    out.push_str("// Code generated by boapi ${BOAPI_VERSION}. DO NOT EDIT.\n")
+    out.push_str("// Source: ${cfg.spec} (OpenAPI ${spec.openapi_raw})\n")
+    out.push_str("namespace ${cfg.namespace_name}\n\n")
+
+    // Auth enum + security scheme constructors
+    out.push_str("/// Authentication strategy applied by [[${client_name}]].\n")
+    out.push_str("@derive(Eq, Show)\n")
+    out.push_str("pub enum Auth {\n")
+    out.push_str("    None,\n")
+    out.push_str("    Bearer { token: str },\n")
+    out.push_str("    ApiKeyHeader { name: str, value: str },\n")
+    out.push_str("    ApiKeyQuery { name: str, value: str },\n")
+    out.push_str("    Basic { username: str, password: str },\n")
+    out.push_str("}\n\n")
+
+    let used_auth_fns: Set<str> = Set.new<str>()
+    for scheme in spec.security_schemes {
+        let fn_name: str = make_unique_ident(sanitize_method_name(scheme.name), mut used_auth_fns)
+        if !scheme.description.is_empty() {
+            push_doc_comment(mut out, "", scheme.description)
+        } else {
+            out.push_str("/// Builds [[Auth]] for OpenAPI security scheme `${scheme.name}`.\n")
+        }
+        match scheme.kind {
+            .HttpBearer | .OAuth2 | .OpenIdConnect => {
+                out.push_str("pub fn Auth.${fn_name}(token: str) -> Auth {\n")
+                out.push_str("    Auth.Bearer { token: token.clone() }\n")
+                out.push_str("}\n\n")
+            },
+            .HttpBasic => {
+                out.push_str("pub fn Auth.${fn_name}(username: str, password: str) -> Auth {\n")
+                out.push_str("    Auth.Basic { username: username.clone(), password: password.clone() }\n")
+                out.push_str("}\n\n")
+            },
+            .ApiKeyHeader { header_name } => {
+                let esc: str = escape_blood_str(header_name)
+                out.push_str("pub fn Auth.${fn_name}(value: str) -> Auth {\n")
+                out.push_str("    Auth.ApiKeyHeader { name: \"${esc}\", value: value.clone() }\n")
+                out.push_str("}\n\n")
+            },
+            .ApiKeyQuery { query_name } => {
+                let esc: str = escape_blood_str(query_name)
+                out.push_str("pub fn Auth.${fn_name}(value: str) -> Auth {\n")
+                out.push_str("    Auth.ApiKeyQuery { name: \"${esc}\", value: value.clone() }\n")
+                out.push_str("}\n\n")
+            },
+            .ApiKeyCookie { cookie_name } => {
+                let esc: str = escape_blood_str(cookie_name)
+                out.push_str("pub fn Auth.${fn_name}(value: str) -> Auth {\n")
+                out.push_str("    Auth.ApiKeyHeader { name: \"Cookie\", value: \"${esc}=$${value}\" }\n")
+                out.push_str("}\n\n")
+            },
+            .Other { .. } => {
+                out.push_str("pub fn Auth.${fn_name}(token: str) -> Auth {\n")
+                out.push_str("    Auth.Bearer { token: token.clone() }\n")
+                out.push_str("}\n\n")
+            },
+        }
+    }
+
+    // ClientConfig
+    out.push_str("/// Runtime configuration for [[${client_name}]].\n")
+    out.push_str("@derive(Eq, Show)\n")
+    out.push_str("pub struct ClientConfig {\n")
+    out.push_str("    pub base_url: str,\n")
+    out.push_str("    pub auth: Auth = .None,\n")
+    out.push_str("    pub timeout_ms: u64 = ${cfg.sdk_default_timeout_ms}u64,\n")
+    out.push_str("    pub default_headers: Vec<(str, str)> = [],\n")
+    out.push_str("    pub max_retries: u64 = ${default_retries}u64,\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Creates a [[ClientConfig]] targeting `base_url`.\n")
+    out.push_str("pub fn ClientConfig.new(base_url: str) -> ClientConfig {\n")
+    out.push_str("    ClientConfig { base_url: base_url.clone() }\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Returns a copy of `cfg` with `auth` configured.\n")
+    out.push_str("pub fn ClientConfig.with_auth(move cfg: ClientConfig, move auth: Auth) -> ClientConfig {\n")
+    out.push_str("    cfg.auth = auth\n")
+    out.push_str("    cfg\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Returns a copy of `cfg` using bearer token authentication.\n")
+    out.push_str("pub fn ClientConfig.with_bearer(move cfg: ClientConfig, token: str) -> ClientConfig {\n")
+    out.push_str("    cfg.auth = Auth.Bearer { token: token.clone() }\n")
+    out.push_str("    cfg\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Returns a copy of `cfg` with an updated request timeout in milliseconds.\n")
+    out.push_str("pub fn ClientConfig.with_timeout_ms(move cfg: ClientConfig, timeout_ms: u64) -> ClientConfig {\n")
+    out.push_str("    cfg.timeout_ms = timeout_ms\n")
+    out.push_str("    cfg\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Appends a default request header to `cfg`.\n")
+    out.push_str("pub fn ClientConfig.with_header(move cfg: ClientConfig, name: str, value: str) -> ClientConfig {\n")
+    out.push_str("    cfg.default_headers.push((name.clone(), value.clone()))\n")
+    out.push_str("    cfg\n")
+    out.push_str("}\n\n")
+
+    // SdkError
+    out.push_str("/// Structured error returned by all [[${client_name}]] operations.\n")
+    out.push_str("@derive(Eq)\n")
+    out.push_str("pub enum SdkError {\n")
+    out.push_str("    Transport { err: http.ClientError },\n")
+    out.push_str("    InvalidHeader { err: http.InvalidHeader },\n")
+    out.push_str("    Decode { err: std.json.Bad, body: str },\n")
+    if cfg.emit_problem_details {
+        out.push_str("    Api { status: u16, body: str, problem: Option<http.ProblemDetails> },\n")
+    } else {
+        out.push_str("    Api { status: u16, body: str },\n")
+    }
+    out.push_str("    UnexpectedStatus { status: u16, body: str },\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Returns the HTTP status code associated with `err`, if any.\n")
+    out.push_str("pub fn SdkError.status(err: SdkError) -> Option<u16> {\n")
+    out.push_str("    match err {\n")
+    out.push_str("        .Transport { err: ce } => ce.status(),\n")
+    out.push_str("        .Api { status, .. } => .Some(status),\n")
+    out.push_str("        .UnexpectedStatus { status, .. } => .Some(status),\n")
+    out.push_str("        .InvalidHeader { .. } | .Decode { .. } => .None,\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+
+    // Internal SDK runtime helpers
+    out.push_str("priv fn sdk_join_url(base: str, path: str) -> str {\n")
+    out.push_str("    let b: str = base.clone()\n")
+    out.push_str("    while b.ends_with(\"/\") {\n")
+    out.push_str("        b = b[0u64..b.len() - 1u64].clone()\n")
+    out.push_str("    }\n")
+    out.push_str("    if path.starts_with(\"/\") {\n")
+    out.push_str("        \"$${b}$${path}\"\n")
+    out.push_str("    } else {\n")
+    out.push_str("        \"$${b}/$${path}\"\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+
+    out.push_str("priv fn sdk_encode_segment(val: str) -> str {\n")
+    out.push_str("    let out: str = \"\"\n")
+    out.push_str("    std.enc.push_percent(mut out, val, .Component)\n")
+    out.push_str("    out\n")
+    out.push_str("}\n\n")
+
+    out.push_str("priv fn sdk_push_query(mut url: str, mut has_query: bool, key: str, val: str) {\n")
+    out.push_str("    if has_query { url.push(\"&\") } else { url.push(\"?\"); has_query = true }\n")
+    out.push_str("    std.enc.push_percent(mut url, key, .Component)\n")
+    out.push_str("    url.push(\"=\")\n")
+    out.push_str("    std.enc.push_percent(mut url, val, .Component)\n")
+    out.push_str("}\n\n")
+
+    out.push_str("priv fn sdk_with_header(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { SdkError } {\n")
+    out.push_str("    try {\n")
+    out.push_str("        req.with_header(name, value)?\n")
+    out.push_str("    } catch {\n")
+    out.push_str("        err => fail SdkError.InvalidHeader { err },\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+
+    out.push_str("priv fn sdk_apply_config(move req: http.ClientRequest, cfg: ClientConfig) -> http.ClientRequest fails { SdkError } {\n")
+    out.push_str("    let cur: http.ClientRequest = req.with_timeout(http.ClientTimeout { total_ms: cfg.timeout_ms })\n")
+    out.push_str("    for hdr in cfg.default_headers {\n")
+    out.push_str("        cur = sdk_with_header(move cur, hdr.0, hdr.1)?\n")
+    out.push_str("    }\n")
+    out.push_str("    match cfg.auth {\n")
+    out.push_str("        .None | .ApiKeyQuery { .. } => cur,\n")
+    out.push_str("        .Bearer { token } => try {\n")
+    out.push_str("            cur.with_bearer(token)?\n")
+    out.push_str("        } catch {\n")
+    out.push_str("            err => fail SdkError.InvalidHeader { err },\n")
+    out.push_str("        },\n")
+    out.push_str("        .ApiKeyHeader { name, value } => sdk_with_header(move cur, name, value)?,\n")
+    out.push_str("        .Basic { username, password } => {\n")
+    out.push_str("            let raw: str = \"$${username}:$${password}\"\n")
+    out.push_str("            let raw_bytes: [u8] = raw\n")
+    out.push_str("            let encoded: str = std.enc.base64_str(raw_bytes, .Standard)\n")
+    out.push_str("            sdk_with_header(move cur, \"Authorization\", \"Basic $${encoded}\")?\n")
+    out.push_str("        },\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+
+    out.push_str("priv fn sdk_execute(req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { SdkError } {\n")
+    out.push_str("    try {\n")
+    out.push_str("        http.Client.execute(req)?\n")
+    out.push_str("    } catch {\n")
+    out.push_str("        err => fail SdkError.Transport { err },\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+
+    out.push_str("priv fn sdk_response_text(resp: http.ClientResponse) -> str {\n")
+    out.push_str("    match try std.text.from_utf8_slice(resp.body.view_of()) {\n")
+    out.push_str("        .Ok(s) => s,\n")
+    out.push_str("        .Err(_) => \"<non-utf8 response body>\",\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+
+    out.push_str("priv fn sdk_error_from_response(resp: http.ClientResponse) -> SdkError {\n")
+    out.push_str("    let body: str = sdk_response_text(resp)\n")
+    out.push_str("    if resp.status >= 400u16 {\n")
+    if cfg.emit_problem_details {
+        out.push_str("        let problem: Option<http.ProblemDetails> = match try std.json.decode<http.ProblemDetails>(body) {\n")
+        out.push_str("            .Ok(p) => if p.title.len() > 0u64 || p.detail.len() > 0u64 || p.kind.len() > 0u64 || p.status.is_some() { .Some(p) } else { .None },\n")
+        out.push_str("            .Err(_) => .None,\n")
+        out.push_str("        }\n")
+        out.push_str("        SdkError.Api { status: resp.status, body, problem }\n")
+    } else {
+        out.push_str("        SdkError.Api { status: resp.status, body }\n")
+    }
+    out.push_str("    } else {\n")
+    out.push_str("        SdkError.UnexpectedStatus { status: resp.status, body }\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+
+    out.push_str("priv fn sdk_decode_json<T: std.Json>(body: str) -> T fails { SdkError } {\n")
+    out.push_str("    try {\n")
+    out.push_str("        std.json.decode<T>(body)?\n")
+    out.push_str("    } catch {\n")
+    out.push_str("        err => fail SdkError.Decode { err, body: body.clone() },\n")
+    out.push_str("    }\n")
+    out.push_str("}\n\n")
+
+    // Top-level SDK Client struct
+    let default_base: str = if !spec.servers.is_empty() {
+        escape_blood_str(spec.servers[0u64].url)
+    } else {
+        "http://localhost:8080"
+    }
+    out.push_str("/// Ergonomic typed SDK client over `needs { http.Client }`.\n")
+    out.push_str("pub struct ${client_name} {\n")
+    out.push_str("    pub config: ClientConfig,\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Creates a [[${client_name}]] pointing at `base_url`.\n")
+    out.push_str("pub fn ${client_name}.new(base_url: str = \"${default_base}\") -> ${client_name} {\n")
+    out.push_str("    ${client_name} { config: ClientConfig.new(base_url) }\n")
+    out.push_str("}\n\n")
+
+    out.push_str("/// Creates a [[${client_name}]] from a full [[ClientConfig]].\n")
+    out.push_str("pub fn ${client_name}.with_config(config: ClientConfig) -> ${client_name} {\n")
+    out.push_str("    ${client_name} { config: config.clone() }\n")
+    out.push_str("}\n\n")
+
+    // Emit tag-grouped resource sub-clients when enabled.
+    if cfg.group_by_tag && !spec.tags.is_empty() {
+        let op_names: Set<str> = Set.new<str>()
+        for op in spec.operations {
+            let _ = op_names.insert(op.blood_name.clone())
+        }
+        let used_tag_structs: Set<str> = Set.new<str>()
+        for tg in spec.tags {
+            let sub_struct: str = make_unique_ident("${tg.blood_name}Api", mut used_tag_structs)
+            let accessor: str = if op_names.contains(tg.method_name) {
+                "${tg.method_name}_api"
+            } else {
+                tg.method_name.clone()
+            }
+            if !tg.description.is_empty() {
+                push_doc_comment(mut out, "", tg.description)
+            } else {
+                out.push_str("/// Resource client for `${tg.name}` operations.\n")
+            }
+            out.push_str("pub struct ${sub_struct} {\n")
+            out.push_str("    pub config: ClientConfig,\n")
+            out.push_str("}\n\n")
+
+            out.push_str("/// Returns the [[${sub_struct}]] resource client.\n")
+            out.push_str("pub fn ${client_name}.${accessor}(c: ${client_name}) -> ${sub_struct} {\n")
+            out.push_str("    ${sub_struct} { config: c.config.clone() }\n")
+            out.push_str("}\n\n")
+
+            for op_idx in tg.operation_indices {
+                emit_sdk_op_method(mut out, spec, sub_struct, spec.operations[op_idx])
+            }
+        }
+    }
+
+    // Also emit direct top-level methods on `<ServiceName>Client` for flat ergonomics.
+    for op in spec.operations {
+        emit_sdk_op_method(mut out, spec, client_name, op)
+    }
+
+    out.to_str() ?? ""
+}

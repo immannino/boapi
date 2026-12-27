@@ -1,0 +1,237 @@
+/// Configuration loader and schema for `boapi.toml`.
+namespace boapi;
+
+/// Code generation mode controlling which generated Blood artifacts are emitted.
+@derive(Copy, Eq, Show)
+pub enum GenMode {
+    All,
+    Models,
+    Server,
+    Sdk,
+}
+
+/// Parses a `mode` string (`"all"`, `"models"`, `"server"`, `"sdk"`).
+pub fn GenMode.parse(raw: str) -> Option<GenMode> {
+    match raw {
+        "all" => .Some(.All),
+        "models" => .Some(.Models),
+        "server" => .Some(.Server),
+        "sdk" => .Some(.Sdk),
+        _ => .None,
+    }
+}
+
+/// Canonical string form of `mode`.
+pub fn GenMode.as_str(mode: GenMode) -> str {
+    match mode {
+        .All => "all",
+        .Models => "models",
+        .Server => "server",
+        .Sdk => "sdk",
+    }
+}
+
+/// Whether `mode` emits `models.gen.blood`.
+pub fn GenMode.emits_models(mode: GenMode) -> bool {
+    match mode {
+        .All | .Models | .Server | .Sdk => true,
+    }
+}
+
+/// Whether `mode` emits `server.gen.blood`.
+pub fn GenMode.emits_server(mode: GenMode) -> bool {
+    match mode {
+        .All | .Server => true,
+        .Models | .Sdk => false,
+    }
+}
+
+/// Whether `mode` emits `sdk.gen.blood`.
+pub fn GenMode.emits_sdk(mode: GenMode) -> bool {
+    match mode {
+        .All | .Sdk => true,
+        .Models | .Server => false,
+    }
+}
+
+/// Custom OpenAPI schema/format to Blood type override (`[[type_overrides]]`).
+@derive(Eq, Show)
+pub struct TypeOverride {
+    pub schema: str = "",
+    pub format: str = "",
+    pub blood_type: str,
+}
+
+/// Parsed `boapi.toml` configuration.
+@derive(Eq, Show)
+pub struct BoapiConfig {
+    pub spec: str = "openapi.yaml",
+    pub out: str = "src/api",
+    pub namespace_name: str = "api",
+    pub mode: GenMode = .All,
+    pub service_name: str = "",
+    pub group_by_tag: bool = true,
+    pub emit_validation: bool = true,
+    pub emit_problem_details: bool = true,
+    pub emit_loopback_helpers: bool = true,
+    pub sdk_retry_defaults: bool = true,
+    pub sdk_default_timeout_ms: u64 = 30_000u64,
+    pub type_overrides: Vec<TypeOverride> = [],
+}
+
+/// Configuration loading and validation failure.
+@derive(Eq, Show)
+pub enum ConfigError {
+    Parse { message: str },
+    Invalid { message: str },
+}
+
+/// Formats `err` as a single human-readable diagnostic string.
+pub fn ConfigError.describe(err: ConfigError) -> str {
+    match err {
+        .Parse { message } => "boapi.toml parse error: ${message}",
+        .Invalid { message } => "boapi.toml invalid setting: ${message}",
+    }
+}
+
+/// Parses a `boapi.toml` document into a validated [[BoapiConfig]].
+pub fn parse_config(text: str) -> BoapiConfig fails { ConfigError } {
+    let doc: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => fail ConfigError.Parse {
+            message: "line ${line}, col ${col}: ${msg}",
+        },
+    }
+    let cfg: BoapiConfig = BoapiConfig {}
+    if doc.get_str("spec") is .Some(v) {
+        if v.trim().is_empty() {
+            fail ConfigError.Invalid { message: "`spec` must not be empty" }
+        }
+        cfg.spec = v
+    }
+    if doc.get_str("out") is .Some(v) {
+        if v.trim().is_empty() {
+            fail ConfigError.Invalid { message: "`out` must not be empty" }
+        }
+        cfg.out = v
+    }
+    if doc.get_str("namespace") is .Some(v) {
+        if v.trim().is_empty() {
+            fail ConfigError.Invalid { message: "`namespace` must not be empty" }
+        }
+        cfg.namespace_name = v
+    }
+    if doc.get_str("mode") is .Some(v) {
+        let .Some(parsed) = GenMode.parse(v) else {
+            fail ConfigError.Invalid {
+                message: "unknown `mode` '${v}' (expected all, models, server, or sdk)",
+            }
+        }
+        cfg.mode = parsed
+    }
+    if doc.get_str("service_name") is .Some(v) {
+        cfg.service_name = v
+    }
+    if doc.get_bool("group_by_tag") is .Some(v) {
+        cfg.group_by_tag = v
+    }
+    if doc.get_bool("emit_validation") is .Some(v) {
+        cfg.emit_validation = v
+    }
+    if doc.get_bool("emit_problem_details") is .Some(v) {
+        cfg.emit_problem_details = v
+    }
+    if doc.get_bool("emit_loopback_helpers") is .Some(v) {
+        cfg.emit_loopback_helpers = v
+    }
+    if doc.get_bool("sdk_retry_defaults") is .Some(v) {
+        cfg.sdk_retry_defaults = v
+    }
+    if doc.get_int("sdk_default_timeout_ms") is .Some(v) {
+        if v < 0i64 {
+            fail ConfigError.Invalid { message: "`sdk_default_timeout_ms` must be non-negative" }
+        }
+        cfg.sdk_default_timeout_ms = v.to_u64()
+    }
+    if doc.get_array("type_overrides") is .Some(arr) {
+        for item in arr {
+            let schema_name: str = item.get_str("schema") ?? ""
+            let format_name: str = item.get_str("format") ?? ""
+            let .Some(blood_type) = item.get_str("blood_type") else {
+                fail ConfigError.Invalid {
+                    message: "each `[[type_overrides]]` entry requires `blood_type`",
+                }
+            }
+            if schema_name.is_empty() && format_name.is_empty() {
+                fail ConfigError.Invalid {
+                    message: "each `[[type_overrides]]` entry requires `schema` or `format`",
+                }
+            }
+            if blood_type.trim().is_empty() {
+                fail ConfigError.Invalid {
+                    message: "`[[type_overrides]].blood_type` must not be empty",
+                }
+            }
+            cfg.type_overrides.push(TypeOverride {
+                schema: schema_name,
+                format: format_name,
+                blood_type,
+            })
+        }
+    }
+    cfg
+}
+
+/// Resolves a schema name or OpenAPI format against `cfg.type_overrides`.
+pub fn BoapiConfig.find_override(cfg: BoapiConfig, schema_name: str, format_name: str) -> Option<str> {
+    if !schema_name.is_empty() {
+        for ov in cfg.type_overrides {
+            if !ov.schema.is_empty() && ov.schema == schema_name {
+                return .Some(ov.blood_type.clone())
+            }
+        }
+    }
+    if !format_name.is_empty() {
+        for ov in cfg.type_overrides {
+            if !ov.format.is_empty() && ov.format == format_name {
+                return .Some(ov.blood_type.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the effective Blood service name for `cfg` and OpenAPI `info.title`.
+pub fn BoapiConfig.effective_service_name(cfg: BoapiConfig, spec_title: str) -> str {
+    if !cfg.service_name.trim().is_empty() {
+        return sanitize_type_name(cfg.service_name)
+    }
+    if !spec_title.trim().is_empty() {
+        return sanitize_type_name(spec_title)
+    }
+    "Api"
+}
+
+/// Starter `boapi.toml` emitted by `boapi init`.
+pub fn default_config_toml() -> str {
+    """
+    # boapi configuration — OpenAPI 3.0 & 3.1 to Blood code generator
+    spec = "openapi.yaml"
+    out = "src/api"
+    namespace = "api"
+    mode = "all"
+    service_name = "Api"
+    group_by_tag = true
+    emit_validation = true
+    emit_problem_details = true
+    emit_loopback_helpers = true
+    sdk_retry_defaults = true
+    sdk_default_timeout_ms = 30000
+
+    # Optional custom OpenAPI schema/format overrides:
+    # [[type_overrides]]
+    # format = "uuid"
+    # blood_type = "str"
+    """
+}

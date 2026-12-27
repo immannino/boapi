@@ -1,0 +1,381 @@
+/// Normalized OpenAPI 3.0 & 3.1 Intermediate Representation (IR) for code generation, linting,
+/// breaking-change diffing, and agent inspection.
+namespace boapi;
+
+/// Detected OpenAPI major.minor specification family.
+@derive(Copy, Eq, Show)
+pub enum OpenApiVersion {
+    V30,
+    V31,
+}
+
+/// Human-readable version label.
+pub fn OpenApiVersion.as_str(v: OpenApiVersion) -> str {
+    match v {
+        .V30 => "3.0",
+        .V31 => "3.1",
+    }
+}
+
+/// Supported OpenAPI HTTP methods.
+@derive(Copy, Eq, Show)
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+    Options,
+}
+
+/// Parses an OpenAPI path-item HTTP method key (lowercase or uppercase).
+pub fn HttpMethod.parse(raw: str) -> Option<HttpMethod> {
+    let lower: str = std.text.ascii_lower_str(raw)
+    match lower {
+        "get" => .Some(.Get),
+        "post" => .Some(.Post),
+        "put" => .Some(.Put),
+        "patch" => .Some(.Patch),
+        "delete" => .Some(.Delete),
+        "head" => .Some(.Head),
+        "options" => .Some(.Options),
+        _ => .None,
+    }
+}
+
+/// Uppercase HTTP verb (`"GET"`, `"POST"`, ...).
+pub fn HttpMethod.as_str(m: HttpMethod) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+        .Head => "HEAD",
+        .Options => "OPTIONS",
+    }
+}
+
+/// Lowercase `@http.<method>` attribute name for `@derive(http.Api)`.
+pub fn HttpMethod.attr_name(m: HttpMethod) -> str {
+    match m {
+        .Get => "get",
+        .Post => "post",
+        .Put => "put",
+        .Patch => "patch",
+        .Delete => "delete",
+        .Head => "head",
+        .Options => "options",
+    }
+}
+
+/// `http.Method.<Variant>` expression for generated SDK code.
+pub fn HttpMethod.http_variant(m: HttpMethod) -> str {
+    match m {
+        .Get => "http.Method.Get",
+        .Post => "http.Method.Post",
+        .Put => "http.Method.Put",
+        .Patch => "http.Method.Patch",
+        .Delete => "http.Method.Delete",
+        .Head => "http.Method.Head",
+        .Options => "http.Method.Options",
+    }
+}
+
+/// Wire location of an OpenAPI operation parameter.
+@derive(Copy, Eq, Show)
+pub enum ParamLocation {
+    Path,
+    Query,
+    Header,
+    Cookie,
+}
+
+/// Parses an OpenAPI parameter `in` value.
+pub fn ParamLocation.parse(raw: str) -> Option<ParamLocation> {
+    match raw {
+        "path" => .Some(.Path),
+        "query" => .Some(.Query),
+        "header" => .Some(.Header),
+        "cookie" => .Some(.Cookie),
+        _ => .None,
+    }
+}
+
+/// Canonical OpenAPI `in` name.
+pub fn ParamLocation.as_str(loc: ParamLocation) -> str {
+    match loc {
+        .Path => "path",
+        .Query => "query",
+        .Header => "header",
+        .Cookie => "cookie",
+    }
+}
+
+/// OpenAPI validation constraints extracted from a schema.
+@derive(Eq, Show)
+pub struct ValidationRules {
+    pub min_length: Option<u64> = .None,
+    pub max_length: Option<u64> = .None,
+    pub minimum: Option<f64> = .None,
+    pub maximum: Option<f64> = .None,
+    pub exclusive_minimum: Option<f64> = .None,
+    pub exclusive_maximum: Option<f64> = .None,
+    pub min_items: Option<u64> = .None,
+    pub max_items: Option<u64> = .None,
+    pub pattern: Option<str> = .None,
+}
+
+/// Returns `true` when at least one validation rule is set.
+pub fn ValidationRules.has_any(r: ValidationRules) -> bool {
+    r.min_length.is_some()
+        || r.max_length.is_some()
+        || r.minimum.is_some()
+        || r.maximum.is_some()
+        || r.exclusive_minimum.is_some()
+        || r.exclusive_maximum.is_some()
+        || r.min_items.is_some()
+        || r.max_items.is_some()
+}
+
+/// Normalized Blood type reference derived from an OpenAPI 3.0 or 3.1 schema.
+@derive(Eq, Show)
+pub enum TypeRef {
+    Str,
+    I32,
+    I64,
+    F32,
+    F64,
+    Bool,
+    Bytes,
+    AnyJson,
+    Array { item: TypeRef },
+    Map { value: TypeRef },
+    Nullable { inner: TypeRef },
+    Named { name: str },
+    Override { blood_type: str },
+}
+
+/// Renders `ty` as a Blood type syntax string.
+pub fn TypeRef.to_blood(ty: TypeRef) -> str {
+    match ty {
+        .Str => "str",
+        .I32 => "i32",
+        .I64 => "i64",
+        .F32 => "f32",
+        .F64 => "f64",
+        .Bool => "bool",
+        .Bytes => "Vec<u8>",
+        .AnyJson => "std.json.Value",
+        .Array { item } => "Vec<${item.to_blood()}>",
+        .Map { value } => "Map<str, ${value.to_blood()}>",
+        .Nullable { inner } => "Option<${inner.to_blood()}>",
+        .Named { name } => name.clone(),
+        .Override { blood_type } => blood_type.clone(),
+    }
+}
+
+/// Unwraps a top-level `TypeRef.Nullable` if present.
+pub fn TypeRef.unwrap_nullable(ty: TypeRef) -> TypeRef {
+    match ty {
+        .Nullable { inner } => inner.clone(),
+        _ => ty.clone(),
+    }
+}
+
+/// Whether `ty` is directly `TypeRef.Nullable`.
+pub fn TypeRef.is_nullable(ty: TypeRef) -> bool {
+    ty is .Nullable { .. }
+}
+
+/// One field of a generated Blood struct.
+@derive(Eq, Show)
+pub struct FieldDef {
+    pub wire_name: str,
+    pub blood_name: str,
+    pub needs_rename: bool = false,
+    pub description: str = "",
+    pub ty: TypeRef,
+    pub required: bool = false,
+    pub nullable: bool = false,
+    pub deprecated: bool = false,
+    pub rules: ValidationRules = ValidationRules {},
+}
+
+/// Whether this field is represented as `Option<T>` on the generated Blood struct.
+pub fn FieldDef.is_optional(f: FieldDef) -> bool {
+    !f.required || f.nullable || f.ty.is_nullable()
+}
+
+/// Effective Blood field type (`Option<T>` when optional/nullable, else `T`).
+pub fn FieldDef.blood_type(f: FieldDef) -> str {
+    let base: TypeRef = f.ty.unwrap_nullable()
+    if f.is_optional() {
+        "Option<${base.to_blood()}>"
+    } else {
+        base.to_blood()
+    }
+}
+
+/// One variant of a string-backed OpenAPI enum.
+@derive(Eq, Show)
+pub struct EnumVariant {
+    pub wire_value: str,
+    pub blood_name: str,
+    pub needs_rename: bool = false,
+    pub description: str = "",
+}
+
+/// One arm of an OpenAPI `oneOf` / `anyOf` tagged union enum.
+@derive(Eq, Show)
+pub struct UnionVariant {
+    pub tag_value: str,
+    pub blood_name: str,
+    pub target_ty: TypeRef,
+}
+
+/// Structural kind of a named schema emitted in `models.gen.blood`.
+@derive(Eq, Show)
+pub enum SchemaKind {
+    Struct { fields: Vec<FieldDef> },
+    StringEnum { variants: Vec<EnumVariant> },
+    Union { discriminator: Option<str>, variants: Vec<UnionVariant> },
+    Alias { target: TypeRef },
+}
+
+/// Named OpenAPI schema normalized for Blood code generation.
+@derive(Eq, Show)
+pub struct SchemaDef {
+    pub name: str,
+    pub orig_name: str,
+    pub description: str = "",
+    pub kind: SchemaKind,
+    pub deprecated: bool = false,
+    pub from_inline: bool = false,
+}
+
+/// One operation parameter (`path`, `query`, `header`, `cookie`).
+@derive(Eq, Show)
+pub struct ParamDef {
+    pub wire_name: str,
+    pub blood_name: str,
+    pub location: ParamLocation,
+    pub ty: TypeRef,
+    pub required: bool = false,
+    pub description: str = "",
+    pub deprecated: bool = false,
+}
+
+/// Operation request body metadata.
+@derive(Eq, Show)
+pub struct RequestBodyDef {
+    pub content_type: str = "application/json",
+    pub ty: TypeRef,
+    pub required: bool = true,
+    pub description: str = "",
+}
+
+/// One documented response status on an operation.
+@derive(Eq, Show)
+pub struct ResponseDef {
+    pub status: str,
+    pub status_code: Option<u16> = .None,
+    pub content_type: str = "",
+    pub ty: Option<TypeRef> = .None,
+    pub description: str = "",
+}
+
+/// One normalized OpenAPI operation.
+@derive(Eq, Show)
+pub struct OperationDef {
+    pub operation_id: str,
+    pub has_explicit_id: bool = true,
+    pub blood_name: str,
+    pub method: HttpMethod,
+    pub path: str,
+    pub summary: str = "",
+    pub description: str = "",
+    pub tags: Vec<str> = [],
+    pub params: Vec<ParamDef> = [],
+    pub request_body: Option<RequestBodyDef> = .None,
+    pub responses: Vec<ResponseDef> = [],
+    pub success_status: u16 = 200u16,
+    pub success_ty: Option<TypeRef> = .None,
+    pub deprecated: bool = false,
+    pub security_names: Vec<str> = [],
+}
+
+/// Kind of OpenAPI `components.securitySchemes` entry.
+@derive(Eq, Show)
+pub enum SecuritySchemeKind {
+    HttpBearer,
+    HttpBasic,
+    ApiKeyHeader { header_name: str },
+    ApiKeyQuery { query_name: str },
+    ApiKeyCookie { cookie_name: str },
+    OAuth2,
+    OpenIdConnect,
+    Other { kind_name: str },
+}
+
+/// Normalized security scheme definition.
+@derive(Eq, Show)
+pub struct SecuritySchemeDef {
+    pub name: str,
+    pub kind: SecuritySchemeKind,
+    pub description: str = "",
+}
+
+/// Server URL entry from `servers`.
+@derive(Eq, Show)
+pub struct ServerDef {
+    pub url: str,
+    pub description: str = "",
+}
+
+/// Tag-based resource group used for SDK sub-clients (`group_by_tag = true`).
+@derive(Eq, Show)
+pub struct TagGroup {
+    pub name: str,
+    pub blood_name: str,
+    pub method_name: str,
+    pub description: str = "",
+    pub operation_indices: Vec<u64> = [],
+}
+
+/// Complete normalized OpenAPI 3.0 / 3.1 specification IR.
+@derive(Eq, Show)
+pub struct ApiSpec {
+    pub openapi_raw: str = "3.1.0",
+    pub version: OpenApiVersion = .V31,
+    pub title: str = "",
+    pub api_version: str = "",
+    pub description: str = "",
+    pub servers: Vec<ServerDef> = [],
+    pub schemas: Vec<SchemaDef> = [],
+    pub operations: Vec<OperationDef> = [],
+    pub security_schemes: Vec<SecuritySchemeDef> = [],
+    pub tags: Vec<TagGroup> = [],
+    pub unresolved_refs: Vec<str> = [],
+    pub duplicate_operation_ids: Vec<str> = [],
+    pub untyped_schema_paths: Vec<str> = [],
+}
+
+/// Looks up a schema by its Blood `name` in `spec`.
+pub fn ApiSpec.find_schema(spec: ApiSpec, name: str) -> Option<SchemaDef> {
+    for s in spec.schemas {
+        if s.name == name {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// Returns `true` when `name` is a `SchemaKind.StringEnum` in `spec`.
+pub fn ApiSpec.is_string_enum(spec: ApiSpec, name: str) -> bool {
+    match spec.find_schema(name) {
+        .Some(s) => s.kind is .StringEnum { .. },
+        .None => false,
+    }
+}

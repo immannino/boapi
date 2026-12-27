@@ -1,0 +1,5 @@
+# boapi manifest v1
+# spec	a971b5d96fc23584bfbec8727d8cdbb7b97e26e37350a0033ee1c0af7e9468d5	openapi.yaml
+448815f907bb9dc693e6e9c5adcaabafb3d9f277eff3d3bf466ca4c2634d68f7	models.gen.blood
+e4a3e85067d2d6122d7e4da3c34dbd0c24f20502c1e319b9096642f48fb96cbc	sdk.gen.blood
+10d4da778f984fe827c65c691b1ec215c19582cb49002668a1530bc4376869fc	server.gen.blood

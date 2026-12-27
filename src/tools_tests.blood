@@ -1,0 +1,300 @@
+/// Tests for `boapi lint`, `boapi diff`, `boapi inspect`, `boapi init`, `boapi generate`,
+/// `boapi check`, and `--prune` using in-memory `std.sys.MemFs`.
+namespace boapi;
+
+test "lint detects unresolved ref, missing operationId, duplicate operationId, path mismatch, and untyped schema" {
+    let messy: str = """
+    openapi: 3.1.0
+    info:
+      title: ""
+      version: 1.0.0
+    paths:
+      /users/{id}:
+        get:
+          parameters:
+            - name: wrongName
+              in: path
+              required: true
+              schema:
+                type: string
+          responses:
+            '200':
+              description: ok
+              content:
+                application/json:
+                  schema:
+                    $$ref: '#/components/schemas/DoesNotExist'
+      /dup1:
+        get:
+          operationId: sameOp
+          responses:
+            '200':
+              description: ok
+      /dup2:
+        post:
+          operationId: sameOp
+          responses:
+            '200':
+              description: ok
+              content:
+                application/json:
+                  schema: {}
+    """
+    let spec: ApiSpec = load_spec(messy, "messy.yaml", BoapiConfig {})?
+    let report: LintReport = lint_spec(spec)
+    assert report.errors >= 4u64
+    assert report.warnings >= 2u64
+
+    let rules: Set<str> = Set.new<str>()
+    for d in report.diagnostics {
+        let _ = rules.insert(d.rule.clone())
+    }
+    assert rules.contains("unresolved-ref")
+    assert rules.contains("duplicate-operation-id")
+    assert rules.contains("missing-operation-id")
+    assert rules.contains("path-param-mismatch")
+    assert rules.contains("untyped-schema")
+    assert rules.contains("missing-info-title")
+}
+
+test "diff detects breaking changes and distinguishes non-breaking additions" {
+    let old_yaml: str = """
+    openapi: 3.1.0
+    info:
+      title: API
+      version: 1.0.0
+    paths:
+      /pets:
+        get:
+          operationId: listPets
+          parameters:
+            - name: limit
+              in: query
+              required: false
+              schema:
+                type: integer
+                format: int32
+          responses:
+            '200':
+              description: ok
+              content:
+                application/json:
+                  schema:
+                    type: array
+                    items:
+                      $$ref: '#/components/schemas/Pet'
+      /legacy:
+        delete:
+          operationId: deleteLegacy
+          responses:
+            '204':
+              description: deleted
+    components:
+      schemas:
+        PetStatus:
+          type: string
+          enum: [available, pending, sold]
+        Pet:
+          type: object
+          required: [id, name]
+          properties:
+            id:
+              type: integer
+              format: int64
+            name:
+              type: string
+            tag:
+              type: string
+    """
+
+    let new_breaking_yaml: str = """
+    openapi: 3.1.0
+    info:
+      title: API
+      version: 2.0.0
+    paths:
+      /pets:
+        get:
+          operationId: listPets
+          parameters:
+            - name: limit
+              in: query
+              required: true
+              schema:
+                type: integer
+                format: int64
+            - name: tenant
+              in: header
+              required: true
+              schema:
+                type: string
+          responses:
+            '201':
+              description: ok
+              content:
+                application/json:
+                  schema:
+                    type: array
+                    items:
+                      $$ref: '#/components/schemas/Pet'
+    components:
+      schemas:
+        PetStatus:
+          type: string
+          enum: [available, sold]
+        Pet:
+          type: object
+          required: [id, name, ownerId]
+          properties:
+            id:
+              type: string
+            name:
+              type: string
+            ownerId:
+              type: integer
+              format: int64
+    """
+
+    let new_compatible_yaml: str = """
+    openapi: 3.1.0
+    info:
+      title: API
+      version: 1.1.0
+    paths:
+      /pets:
+        get:
+          operationId: listPets
+          parameters:
+            - name: limit
+              in: query
+              required: false
+              schema:
+                type: integer
+                format: int32
+            - name: cursor
+              in: query
+              required: false
+              schema:
+                type: string
+          responses:
+            '200':
+              description: ok
+              content:
+                application/json:
+                  schema:
+                    type: array
+                    items:
+                      $$ref: '#/components/schemas/Pet'
+      /legacy:
+        delete:
+          operationId: deleteLegacy
+          responses:
+            '204':
+              description: deleted
+      /health:
+        get:
+          operationId: health
+          responses:
+            '200':
+              description: ok
+    components:
+      schemas:
+        PetStatus:
+          type: string
+          enum: [available, pending, sold, reserved]
+        Pet:
+          type: object
+          required: [id, name]
+          properties:
+            id:
+              type: integer
+              format: int64
+            name:
+              type: string
+            tag:
+              type: string
+            nickname:
+              type: string
+    """
+
+    let old_spec: ApiSpec = load_spec(old_yaml, "old.yaml", BoapiConfig {})?
+    let breaking_spec: ApiSpec = load_spec(new_breaking_yaml, "new.yaml", BoapiConfig {})?
+    let compat_spec: ApiSpec = load_spec(new_compatible_yaml, "compat.yaml", BoapiConfig {})?
+
+    let br: DiffReport = diff_specs(old_spec, breaking_spec)
+    assert br.breaking_count >= 7u64
+    let codes: Set<str> = Set.new<str>()
+    for c in br.changes {
+        let _ = codes.insert(c.code.clone())
+    }
+    assert codes.contains("operation-removed")
+    assert codes.contains("param-became-required")
+    assert codes.contains("param-type-changed")
+    assert codes.contains("required-param-added")
+    assert codes.contains("success-status-changed")
+    assert codes.contains("enum-value-removed")
+    assert codes.contains("field-removed")
+    assert codes.contains("field-type-changed")
+    assert codes.contains("required-field-added")
+
+    let cr: DiffReport = diff_specs(old_spec, compat_spec)
+    assert cr.breaking_count == 0u64
+    assert cr.non_breaking_count >= 4u64
+}
+
+test "CLI init, generate, check, drift detection, prune, lint, diff, and inspect round-trip on MemFs" {
+    provide { std.sys.MemFs } {
+        // 1. `boapi init`
+        let r_init: Outcome = run_cli(["init", "--dir", "proj"])
+        assert r_init.code == 0u8
+        assert std.sys.Fs.exists("proj/boapi.toml")?
+        assert std.sys.Fs.exists("proj/openapi.yaml")?
+
+        // 2. `boapi generate --config proj/boapi.toml --json`
+        let r_gen: Outcome = run_cli(["generate", "--config", "proj/boapi.toml", "--json"])
+        assert r_gen.code == 0u8
+        assert r_gen.stdout.contains("models.gen.blood")
+        assert std.sys.Fs.exists("proj/src/api/models.gen.blood")?
+        assert std.sys.Fs.exists("proj/src/api/server.gen.blood")?
+        assert std.sys.Fs.exists("proj/src/api/sdk.gen.blood")?
+        assert std.sys.Fs.exists("proj/src/api/boapi.manifest")?
+
+        // 3. `boapi check --config proj/boapi.toml` -> clean (exit 0)
+        let r_chk: Outcome = run_cli(["check", "--config", "proj/boapi.toml"])
+        assert r_chk.code == 0u8
+
+        // 4. Tamper with generated file -> `boapi check` exits 1 (drift)
+        std.sys.Fs.write("proj/src/api/models.gen.blood", std.bytes.of_str("// tampered\n"))?
+        let r_drift: Outcome = run_cli(["check", "--config", "proj/boapi.toml"])
+        assert r_drift.code == 1u8
+        assert r_drift.stderr.contains("drift")
+
+        // 5. Re-generate with `--mode models --prune` -> removes stale server & sdk files
+        let r_prune: Outcome = run_cli(["generate", "--config", "proj/boapi.toml", "--mode", "models", "--prune"])
+        assert r_prune.code == 0u8
+        assert std.sys.Fs.exists("proj/src/api/models.gen.blood")?
+        assert !std.sys.Fs.exists("proj/src/api/server.gen.blood")?
+        assert !std.sys.Fs.exists("proj/src/api/sdk.gen.blood")?
+        let r_chk_models: Outcome = run_cli(["check", "--config", "proj/boapi.toml", "--mode", "models"])
+        assert r_chk_models.code == 0u8
+
+        // 6. `boapi lint --config proj/boapi.toml --json`
+        let r_lint: Outcome = run_cli(["lint", "--config", "proj/boapi.toml", "--json"])
+        assert r_lint.code == 0u8
+        let lint_parsed: LintReport = std.json.decode<LintReport>(r_lint.stdout.trim())?
+        assert lint_parsed.errors == 0u64
+
+        // 7. `boapi inspect --config proj/boapi.toml --json`
+        let r_insp: Outcome = run_cli(["inspect", "--config", "proj/boapi.toml", "--json"])
+        assert r_insp.code == 0u8
+        let insp_parsed: InspectReport = std.json.decode<InspectReport>(r_insp.stdout.trim())?
+        assert insp_parsed.title == "Sample API"
+        assert insp_parsed.endpoints.len() == 3u64
+
+        // 8. `boapi diff` identical files -> exit 0
+        let r_diff: Outcome = run_cli(["diff", "proj/openapi.yaml", "proj/openapi.yaml", "--json"])
+        assert r_diff.code == 0u8
+        let diff_parsed: DiffReport = std.json.decode<DiffReport>(r_diff.stdout.trim())?
+        assert diff_parsed.breaking_count == 0u64
+    }
+}
