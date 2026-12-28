@@ -131,8 +131,8 @@ pub fn resolve_json_pointer(root: std.json.Value, ref_str: str) -> Option<std.js
         let key: str = unescape_pointer_seg(seg)
         match cur {
             .Object { .. } => {
-                let .Some(next) = cur.get_view(key) else { return .None }
-                cur = next.to_owned()
+                let .Some(next) = cur.get_view(key).cloned() else { return .None }
+                cur = next
             },
             .List { items } => {
                 let idx_opt: Option<u64> = try std.num.parse_u64(key)
@@ -480,12 +480,9 @@ priv fn extract_union_variants(
     owner_hint: str,
     visited: Set<str>,
 ) -> Option<(Option<str>, Vec<UnionVariant>)> {
-    let list_val: Option<std.json.Value> = if schema.get_view("oneOf") is .Some(v) {
-        .Some(v.to_owned())
-    } else if schema.get_view("anyOf") is .Some(v) {
-        .Some(v.to_owned())
-    } else {
-        .None
+    let list_val: Option<std.json.Value> = match schema.get_view("oneOf").cloned() {
+        .Some(v) => .Some(v),
+        .None => schema.get_view("anyOf").cloned(),
     }
     let .Some(lv) = list_val else { return .None }
     let disc_prop: Option<str> = .None
@@ -884,8 +881,8 @@ priv fn select_media_content(content: std.json.Value) -> Option<(str, std.json.V
         "application/octet-stream",
     ]
     for mt in preferred {
-        if content.get_view(mt) is .Some(entry) {
-            return .Some((mt.clone(), entry.to_owned()))
+        if content.get_view(mt).cloned() is .Some(entry) {
+            return .Some((mt.clone(), entry))
         }
     }
     match content {
