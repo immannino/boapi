@@ -2,7 +2,7 @@
 /// `oneOf`/`anyOf` tagged unions, type aliases, and optional inline `.validate()` methods.
 namespace boapi;
 
-priv const BOAPI_VERSION: str = "0.1.1"
+priv const BOAPI_VERSION: str = "0.1.2"
 
 /// Renders a `f64` as a valid Blood `f64` literal (always containing a decimal point).
 priv fn format_f64_lit(v: f64) -> str {
