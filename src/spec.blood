@@ -157,7 +157,7 @@ pub fn ref_component_name(ref_str: str, section: str) -> Option<str> {
 
 // ── Normalization Context ───────────────────────────────────────────────────────────────────
 
-priv struct NormCtx {
+priv struct NormContext {
     priv root: std.json.Value,
     priv cfg: BoapiConfig,
     priv version: OpenApiVersion,
@@ -169,14 +169,14 @@ priv struct NormCtx {
     priv untyped_paths: Vec<str> = [],
 }
 
-priv fn NormCtx.record_unresolved(mut ctx: NormCtx, ref_str: str) {
+priv fn NormContext.record_unresolved(mut ctx: NormContext, ref_str: str) {
     if !ctx.unresolved_set.contains(ref_str) {
         let _ = ctx.unresolved_set.insert(ref_str.clone())
         ctx.unresolved_refs.push(ref_str.clone())
     }
 }
 
-priv fn NormCtx.alloc_schema_name(mut ctx: NormCtx, desired: str) -> str {
+priv fn NormContext.alloc_schema_name(mut ctx: NormContext, desired: str) -> str {
     let base: str = sanitize_type_name(desired)
     make_unique_ident(base, mut ctx.schema_names)
 }
@@ -303,7 +303,7 @@ priv fn collect_required_set(schema: std.json.Value) -> Set<str> {
 
 /// Resolves a `$ref` on `node` if present, with cycle detection.
 priv fn follow_ref(
-    mut ctx: NormCtx,
+    mut ctx: NormContext,
     node: std.json.Value,
     mut visited: Set<str>,
 ) -> std.json.Value {
@@ -332,7 +332,7 @@ priv fn follow_ref(
 
 /// Collects fields from an object schema or `allOf` composition, merging fields in order.
 priv fn collect_object_fields(
-    mut ctx: NormCtx,
+    mut ctx: NormContext,
     schema: std.json.Value,
     owner_hint: str,
     mut fields: Vec<FieldDef>,
@@ -475,7 +475,7 @@ priv fn extract_string_enum_variants(schema: std.json.Value) -> Option<Vec<EnumV
 
 /// Extracts a `oneOf` or `anyOf` union definition, returning `Option<(Option<str>, Vec<UnionVariant>)>`.
 priv fn extract_union_variants(
-    mut ctx: NormCtx,
+    mut ctx: NormContext,
     schema: std.json.Value,
     owner_hint: str,
     visited: Set<str>,
@@ -596,7 +596,7 @@ priv fn map_primitive_type(cfg: BoapiConfig, ty_str: str, format_str: str) -> Op
 /// Resolves any OpenAPI schema node (referenced or inline) to a Blood [[TypeRef]], hoisting
 /// inline object/enum/union schemas into `ctx.schemas` with deterministic names.
 priv fn resolve_type_ref(
-    mut ctx: NormCtx,
+    mut ctx: NormContext,
     schema: std.json.Value,
     hint: str,
     visited: Set<str>,
@@ -754,7 +754,7 @@ priv fn resolve_type_ref(
 
 /// Normalizes a top-level named schema from `components.schemas.<orig_name>`.
 priv fn normalize_component_schema(
-    mut ctx: NormCtx,
+    mut ctx: NormContext,
     orig_name: str,
     blood_name: str,
     schema: std.json.Value,
@@ -844,7 +844,7 @@ priv fn normalize_component_schema(
 
 /// Normalizes an OpenAPI parameter object (resolving `$ref` if needed).
 priv fn normalize_param(
-    mut ctx: NormCtx,
+    mut ctx: NormContext,
     raw_param: std.json.Value,
     op_hint: str,
 ) -> Option<ParamDef> {
@@ -1030,7 +1030,7 @@ pub fn load_spec(text: str, filename: str, cfg: BoapiConfig) -> ApiSpec fails { 
         }
     }
 
-    let ctx: NormCtx = NormCtx { root: root.clone(), cfg: cfg.clone(), version }
+    let ctx: NormContext = NormContext { root: root.clone(), cfg: cfg.clone(), version }
 
     // Pass 1: reserve deterministic Blood names for all `components.schemas`.
     let comp_schema_order: Vec<(str, str, std.json.Value)> = []

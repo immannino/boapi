@@ -1,13 +1,13 @@
 # boapi
 
-Spec-first **OpenAPI 3.0 & 3.1 → Blood** code generator coupling **models + `@derive(http.Api)` server contracts + ergonomic typed SDK clients**, built in pure Blood `0.0.27` with zero FFI.
+Spec-first **OpenAPI 3.0 & 3.1 → Blood** code generator coupling **models + `@derive(http.Api)` server contracts + ergonomic typed SDK clients**, built in pure Blood `0.0.28` with zero FFI.
 
 ## Highlights
 
 - **Coupled single-spec generation (`mode = "all"`):** emits three clean, deterministic files from one OpenAPI 3.0 or 3.1 spec (YAML or JSON):
   - `models.gen.blood` — `@derive(std.Json, Eq, Show)` structs, string enums (with `.as_str()` / `.from_str()`), `allOf` merged structs, `oneOf`/`anyOf` tagged unions, Blood keyword escaping paired with `@std.Json(rename: "...")`, and inline `.validate()` methods enforcing OpenAPI constraints (`minLength`, `maxLength`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minItems`, `maxItems`).
   - `server.gen.blood` — Blood-native `@derive(http.Api)` `service` contract with `@http.get`/`post`/`put`/`patch`/`delete`, `@http.body`, `@http.query_params`, `@http.headers`, `@http.cookies`, `http.ParamValue` impls for OpenAPI string enums, domain error enum implementing `http.Status` & RFC 9457 `http.Problem`, and `loopback_client()` for zero-socket tests via `http.Call.Loopback`.
-  - `sdk.gen.blood` — Speakeasy/Stainless-inspired ergonomic typed SDK over `needs { http.Client }` with typed `Auth` (generated from `components.securitySchemes`), `ClientConfig`, structured `SdkError` (with automatic RFC 9457 `http.ProblemDetails` decoding), URL/query percent-encoding, trailing defaults on optional operation parameters, and tag-grouped resource sub-clients (`client.pets().list_pets(...)`) plus top-level methods. 100% testable without sockets via `http.Client.Stub`. Live `http.Client.Host` callers also provide a `tls.Tls` layer (`tls.Unaudited` for HTTPS, or `tls.Disabled` for plaintext-only).
+  - `sdk.gen.blood` — Speakeasy/Stainless-inspired ergonomic typed SDK over `needs { http.Client }` with typed `Auth` (generated from `components.securitySchemes`), `ClientConfig`, structured `SdkError` (with automatic RFC 9457 `http.ProblemDetails` decoding), URL/query percent-encoding, trailing defaults on optional operation parameters, and tag-grouped resource sub-clients (`client.pets().list_pets(...)`) plus top-level methods. 100% testable without sockets via `http.Client.Stub`. Live `http.Client.Host` callers also provide a `tls.Tls` layer (`tls.Unaudited` or `tls.awslc` for HTTPS, or `tls.Disabled` for plaintext-only).
 - **Deterministic manifest & CI drift detection:** writes `boapi.manifest` with sorted SHA-256 digests; `boapi check` verifies byte-for-byte freshness and `--prune` removes stale generated files safely.
 - **Built-in developer & LLM agent tooling:**
   - `boapi lint [--strict] [--json]` — checks OpenAPI quality & Blood codegen readiness (unresolved `$ref`, missing/duplicate `operationId`, path template vs parameter mismatches, duplicate route shapes, untyped schemas).
@@ -26,7 +26,7 @@ Package {
     name: "tools"
     src: "."
     deps: [
-        Dep { name: "boapi", source: .Git { url: "https://github.com/immannino/boapi.git", tag: "v0.1.3" }, caps: [.Env, .Fs, .Stdio] }
+        Dep { name: "boapi", source: .Git { url: "https://github.com/immannino/boapi.git", tag: "v0.1.4" }, caps: [.Env, .Fs, .Stdio] }
     ]
 }
 
@@ -45,7 +45,7 @@ For multi-tool `go generate ./...` scripts, call `boapi.exec(["generate", "--con
 
 ### Or Build the Standalone CLI Binary
 
-Build the CLI with Blood `0.0.27`:
+Build the CLI with Blood `0.0.28`:
 
 ```sh
 blood build boapi.main -o target/boapi
@@ -112,7 +112,7 @@ test "typed SDK over stub transport" {
 }
 ```
 
-Live SDK calls use `http.Client.Host` and must also provide a `tls.Tls` layer. Use `tls.Unaudited` for HTTPS, or `tls.Disabled` when every request stays on plaintext `http://`. Declare `Dep { name: "tls", source: .Blood, caps: [.Fs] }` in that package and drop the transitive `Grant` for `tls`.
+Live SDK calls use `http.Client.Host` and must also provide a `tls.Tls` layer. Use `tls.Unaudited` for HTTPS with Blood's unaudited TLS, `tls.awslc.Sys` plus `tls.awslc.Live` for the AWS-LC backend, or `tls.Disabled` when every request stays on plaintext `http://`. Declare `Dep { name: "tls", source: .Blood, caps: [.Fs] }` in that package and drop the transitive `Grant` for `tls`. The AWS-LC backend also needs `Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }`.
 
 See [examples/petstore](examples/petstore) for a complete, checked-in OpenAPI 3.1 specification, its generated `models.gen.blood` / `server.gen.blood` / `sdk.gen.blood`, and passing end-to-end tests.
 

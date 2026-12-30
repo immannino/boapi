@@ -205,7 +205,7 @@ pub fn generate_server(spec: ApiSpec, cfg: BoapiConfig) -> str {
     out.push_str("/// Implement a `layer My${svc_name}: ${svc_name}` and run with:\n")
     out.push_str("/// `provide { std.sys.Host, My${svc_name}, ${svc_name}.Http.App } { http.serve(8080)? }`\n")
     out.push_str("/// Plaintext `http.serve` runs with `std.sys.Host`. Live SDK clients also provide a `tls.Tls` layer:\n")
-    out.push_str("/// `tls.Unaudited` for HTTPS, or `tls.Disabled` for plaintext-only, next to `http.Client.Host`.\n")
+    out.push_str("/// `tls.Unaudited` or `tls.awslc.Live` (with `tls.awslc.Sys`) for HTTPS, or `tls.Disabled` for plaintext-only, next to `http.Client.Host`.\n")
     out.push_str("@derive(http.Api)\n")
     if !spec.title.is_empty() {
         let esc_title: str = escape_blood_str(spec.title)
