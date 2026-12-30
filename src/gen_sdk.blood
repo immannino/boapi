@@ -436,7 +436,7 @@ pub fn generate_sdk(spec: ApiSpec, cfg: BoapiConfig) -> str {
     }
     out.push_str("/// Ergonomic typed SDK client over `needs { http.Client }`.\n")
     out.push_str("/// Live transports (`http.Client.Host` / `http.Client.Live`) also need a `tls.Tls` layer:\n")
-    out.push_str("/// `tls.Unaudited` for HTTPS, or `tls.Disabled` for plaintext-only. Tests can keep using `http.Client.Stub`.\n")
+    out.push_str("/// `tls.Unaudited` or `tls.awslc.Live` (with `tls.awslc.Sys`) for HTTPS, or `tls.Disabled` for plaintext-only. Tests can keep using `http.Client.Stub`.\n")
     out.push_str("pub struct ${client_name} {\n")
     out.push_str("    pub config: ClientConfig,\n")
     out.push_str("}\n\n")

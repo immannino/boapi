@@ -93,6 +93,7 @@ test "generates coupled models, server, and sdk from OpenAPI 3.1 spec" {
     assert server.contains("@http.body(body)")
     assert server.contains("@http.Api(description: \"Petstore Pro\")")
     assert server.contains("pub fn loopback_client() -> Petstore.Http.Client")
+    assert server.contains("tls.awslc.Live")
 
     let sdk: str = generate_sdk(spec, cfg)
     assert sdk.contains("pub enum Auth")
@@ -113,6 +114,7 @@ test "generates coupled models, server, and sdk from OpenAPI 3.1 spec" {
     assert sdk.contains("x_request_id: Option<str> = .None")
     assert sdk.contains("pub fn StoreApi.get_inventory")
     assert sdk.contains("needs { http.Client } fails { SdkError }")
+    assert sdk.contains("tls.awslc.Live")
 }
 
 test "mode selection controls which artifacts are built deterministically" {
