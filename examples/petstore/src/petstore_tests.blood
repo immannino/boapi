@@ -207,6 +207,16 @@ test "generated typed SDK works over http.Client.Stub with tag sub-clients, auth
         assert reqs[0u64].headers.get("Authorization") == .Some("Bearer tok_live_123")
         assert reqs[0u64].headers.get("X-Client") == .Some("boapi-test")
 
+        // Trailing optional SDK params default to `.None` / `[]`
+        http.ClientStubCtrl.on(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/v2/pets" },
+            200u16,
+            "[{\"id\":1,\"name\":\"Luna\",\"status\":\"available\",\"type\":\"cat\"}]",
+        )
+        let all_pets: Vec<Pet> = client.pets().list_pets()?
+        assert all_pets.len() == 1u64
+
         // Tag-grouped store sub-client call
         let inv: Map<str, i64> = client.store().get_inventory()?
         assert inv.lookup("available") == .Some(7i64)

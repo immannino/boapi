@@ -298,7 +298,20 @@ test "loads OpenAPI 3.1 YAML with allOf, oneOf discriminator, nullable array typ
     }
 
     // Check inline request body schema hoisted deterministically as `CreatePetRequest`
-    assert spec.find_schema("CreatePetRequest").is_some()
+    let .Some(req) = spec.find_schema("CreatePetRequest") else { assert false; return }
+    match req.kind {
+        .Struct { fields } => {
+            let age: Option<FieldDef> = .None
+            for f in fields {
+                if f.wire_name == "age" { age = .Some(f.clone()) }
+            }
+            let .Some(agef) = age else { assert false; return }
+            // YAML `minimum: 0` / `maximum: 50` are untagged integers; conversion uses as_i64 first.
+            assert agef.rules.minimum == .Some(0.0)
+            assert agef.rules.maximum == .Some(50.0)
+        },
+        _ => assert false,
+    }
 }
 
 test "loads OpenAPI 3.0 JSON with nullable: true, exclusiveMinimum bool, and byte format" {

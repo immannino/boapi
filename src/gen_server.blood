@@ -16,6 +16,31 @@ priv fn server_param_scalar_type(spec: ApiSpec, ty: TypeRef) -> str {
     }
 }
 
+/// Whether an operation parameter may receive a Blood default (`Option` / empty `Vec`).
+priv fn param_can_default(p: ParamDef) -> bool {
+    match p.location {
+        .Path => false,
+        .Query | .Header | .Cookie => !p.required,
+    }
+}
+
+/// Index of the first trailing optional parameter that can take a default.
+/// Blood requires defaults to be trailing, and a request body is never defaulted.
+priv fn trailing_default_start(params: Vec<ParamDef>, has_body: bool) -> u64 {
+    if has_body { return params.len() }
+    let i: u64 = params.len()
+    while i > 0u64 {
+        if !param_can_default(params[i - 1u64]) { break }
+        i -= 1u64
+    }
+    i
+}
+
+/// Default literal for an optional generated parameter type.
+priv fn optional_param_default(ty: str) -> str {
+    if ty.starts_with("Option<") { ".None" } else { "[]" }
+}
+
 /// Returns the Blood parameter type for a `@derive(http.Api)` operation parameter.
 priv fn server_param_type(spec: ApiSpec, p: ParamDef) -> str {
     let base: TypeRef = p.ty.unwrap_nullable()
@@ -179,6 +204,8 @@ pub fn generate_server(spec: ApiSpec, cfg: BoapiConfig) -> str {
     out.push_str("///\n")
     out.push_str("/// Implement a `layer My${svc_name}: ${svc_name}` and run with:\n")
     out.push_str("/// `provide { std.sys.Host, My${svc_name}, ${svc_name}.Http.App } { http.serve(8080)? }`\n")
+    out.push_str("/// Plaintext `http.serve` runs with `std.sys.Host`. Live SDK clients also provide a `tls.Tls` layer:\n")
+    out.push_str("/// `tls.Unaudited` for HTTPS, or `tls.Disabled` for plaintext-only, next to `http.Client.Host`.\n")
     out.push_str("@derive(http.Api)\n")
     if !spec.title.is_empty() {
         let esc_title: str = escape_blood_str(spec.title)
@@ -244,8 +271,16 @@ pub fn generate_server(spec: ApiSpec, cfg: BoapiConfig) -> str {
         }
 
         let fn_params: Vec<str> = []
+        let default_from: u64 = trailing_default_start(op.params, body_param is .Some(_))
+        let param_i: u64 = 0u64
         for p in op.params {
-            fn_params.push("${p.blood_name}: ${server_param_type(spec, p)}")
+            let ty: str = server_param_type(spec, p)
+            if param_i >= default_from {
+                fn_params.push("${p.blood_name}: ${ty} = ${optional_param_default(ty)}")
+            } else {
+                fn_params.push("${p.blood_name}: ${ty}")
+            }
+            param_i += 1u64
         }
         if body_param is .Some((bname, btype)) {
             fn_params.push("${bname}: ${btype}")
