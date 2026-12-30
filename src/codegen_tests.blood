@@ -86,6 +86,8 @@ test "generates coupled models, server, and sdk from OpenAPI 3.1 spec" {
     assert server.contains("pub service Petstore")
     assert server.contains("@http.get(path: \"/pets/{pet_id}\"")
     assert server.contains("@http.query_params(limit: \"limit\", status: \"status\", tag: \"tag\")")
+    assert server.contains("fn list_pets(limit: Option<i32> = .None, status: Option<PetStatus> = .None, tag: Vec<str> = [])")
+    assert server.contains("fn get_pet(pet_id: i64, x_request_id: Option<str> = .None)")
     assert server.contains("@http.headers(x_request_id: \"X-Request-Id\")")
     assert server.contains("@http.post(path: \"/pets\", status: 201")
     assert server.contains("@http.body(body)")
@@ -107,6 +109,8 @@ test "generates coupled models, server, and sdk from OpenAPI 3.1 spec" {
     assert sdk.contains("pub struct StoreApi")
     assert sdk.contains("pub fn PetstoreClient.pets")
     assert sdk.contains("pub fn PetsApi.list_pets")
+    assert sdk.contains("limit: Option<i32> = .None, status: Option<PetStatus> = .None, tag: Vec<str> = []")
+    assert sdk.contains("x_request_id: Option<str> = .None")
     assert sdk.contains("pub fn StoreApi.get_inventory")
     assert sdk.contains("needs { http.Client } fails { SdkError }")
 }
