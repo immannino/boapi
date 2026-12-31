@@ -5,7 +5,7 @@ Report a vulnerability privately through
 Please do not open a public issue for it.
 
 Fixes go into a new release of the latest version only. `boapi` is early software for a
-pre-alpha language (`Blood 0.0.28`). The generator is pure Blood with zero FFI and uses
+pre-alpha language (`Blood 0.0.29`). The generator is pure Blood with zero FFI and uses
 `std.crypto.sha256` only for deterministic manifest checksums. Generated HTTP servers and SDK
 clients target Blood's `pkg/http`, whose pre-alpha TLS and cryptography are unaudited and not
 for production use. Live HTTPS callers provide a `tls.Tls` layer such as `tls.Unaudited` or
