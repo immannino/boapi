@@ -39,7 +39,7 @@ pub fn parse_spec_value(text: str, filename: str) -> std.json.Value fails { Spec
         }
     }
     let doc: yaml.Doc = try {
-        yaml.parse(text)?
+        yaml.Doc.parse(text)?
     } catch {
         yaml.Error { line, col, msg, .. } => fail SpecError.Parse {
             message: "YAML error at line ${line}, col ${col}: ${msg}",
