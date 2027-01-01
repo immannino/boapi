@@ -1,6 +1,6 @@
 # boapi
 
-Spec-first **OpenAPI 3.0 & 3.1 → Blood** code generator coupling **models + `@derive(http.Api)` server contracts + ergonomic typed SDK clients**, built in pure Blood `0.0.29` with zero FFI.
+Spec-first **OpenAPI 3.0 & 3.1 → Blood** code generator coupling **models + `@derive(http.Api)` server contracts + ergonomic typed SDK clients**, built in pure Blood `0.0.30` with zero FFI.
 
 ## Highlights
 
@@ -26,7 +26,7 @@ Package {
     name: "tools"
     src: "."
     deps: [
-        Dep { name: "boapi", source: .Git { url: "https://github.com/immannino/boapi.git", tag: "v0.1.5" }, caps: [.Env, .Fs, .Stdio] }
+        Dep { name: "boapi", source: .Git { url: "https://github.com/immannino/boapi.git", tag: "v0.1.6" }, caps: [.Env, .Fs, .Stdio] }
     ]
 }
 
@@ -45,7 +45,7 @@ For multi-tool `go generate ./...` scripts, call `boapi.exec(["generate", "--con
 
 ### Or Build the Standalone CLI Binary
 
-Build the CLI with Blood `0.0.29`:
+Build the CLI with Blood `0.0.30`:
 
 ```sh
 blood build boapi.main -o target/boapi
